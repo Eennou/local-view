@@ -514,6 +514,7 @@ pub fn run() -> Result<()> {
                     "Start Receiving"
                 }))?;
                 button.cast::<ContentControl>()?.SetContent(&label)?;
+                visible(&status, !msg.is_empty())?;
                 status.SetText(HSTRING::from(msg))
             }
         };
