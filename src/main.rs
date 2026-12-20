@@ -173,7 +173,7 @@ fn run(
             || frame.width == 0
             || start.elapsed().as_micros() * 9 / 100 >= next as u128
         {
-            capture(&mut frame, mux.viewport, stop)?;
+            capture(&mut frame, Some(mux.viewport.unwrap_or(config::DEFAULT_DISPLAY)), stop)?;
             if stop.load(Ordering::Acquire) {
                 break;
             }

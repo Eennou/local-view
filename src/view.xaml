@@ -62,7 +62,6 @@
   <StackPanel Grid.Row="2" Spacing="0">
     <TextBlock Name="Hint" TextLineBounds="Tight" Margin="0,4,0,8" TextWrapping="Wrap" Opacity="0.8"/>
     <ComboBox Name="Monitor" HorizontalAlignment="Stretch" Margin="0,4,0,4" PlaceholderText="Select a monitor"/>
-    <CheckBox Name="Audio" Margin="0,8,0,0" Content="Play audio" IsChecked="True" Visibility="Collapsed"/>
     <TextBlock Name="Status" Margin="0,8,0,0" TextWrapping="Wrap" MaxLines="3" Visibility="Collapsed"/>
     <SplitButton Name="Share" Margin="0,8,0,0" Content="Share Screen" HorizontalAlignment="Stretch" IsEnabled="False">
       <SplitButton.Flyout>

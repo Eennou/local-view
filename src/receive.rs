@@ -68,7 +68,7 @@ fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
     }
 }
 
-pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
+pub fn listen(picture: Picture) -> Result<Worker> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, config::STREAM_PORT))?;
     // Keep IDR bursts queued while the driver submits the preceding frame.
     socket2::SockRef::from(&socket).set_recv_buffer_size(4 * 1024 * 1024)?;
@@ -76,7 +76,7 @@ pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let worker = thread::spawn(move || {
-        receive(socket, picture, sound, &flag, platform::play).map_err(|e| e.to_string())
+        receive(socket, picture, &flag, platform::play).map_err(|e| e.to_string())
     });
     Ok(Worker {
         updates: None,
@@ -88,7 +88,6 @@ pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
 pub(super) fn receive<P>(
     socket: UdpSocket,
     picture: Picture,
-    sound: bool,
     stop: &AtomicBool,
     play: impl Fn(Samples) -> Result<P>,
 ) -> Result<()> {
@@ -280,7 +279,7 @@ pub(super) fn receive<P>(
                         video.extend(data);
                     }
                 }
-            } else if sound && pid == 0x102 {
+            } else if pid == 0x102 {
                 if start {
                     audio_pes.clear();
                     if payload(data, 0xbd).is_none() {

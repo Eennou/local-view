@@ -12,7 +12,8 @@ mod pw {
     use super::*;
     extern "C" {
         fn lv_init();
-        fn lv_new(fd: i32, node: u32, mode: i32, user: *mut c_void) -> *mut c_void;
+        fn lv_new(fd: i32, node: u32, mode: i32, user: *mut c_void, w: u32, h: u32) -> *mut c_void;
+        fn lv_resize(source: *mut c_void, w: u32, h: u32) -> i32;
         fn lv_poll(source: *mut c_void) -> i32;
         fn lv_free(source: *mut c_void);
     }
@@ -23,19 +24,28 @@ mod pw {
         pub data: Box<T>,
     }
     impl<T> Source<T> {
-        pub fn new(fd: i32, node: u32, mode: i32, data: T) -> Result<Self> {
+        pub fn new(fd: i32, node: u32, mode: i32, data: T, (w, h): (u32, u32)) -> Result<Self> {
             static INIT: std::sync::Once = std::sync::Once::new();
             INIT.call_once(|| unsafe { lv_init() });
             let mut data = Box::new(data);
-            let ptr = unsafe { lv_new(fd, node, mode, (&mut *data as *mut T).cast()) };
+            let ptr = unsafe { lv_new(fd, node, mode, (&mut *data as *mut T).cast(), w, h) };
             if ptr.is_null() {
                 return Err("Failed to connect to PipeWire".into());
             }
             Ok(Self { ptr, data })
         }
         pub fn poll(&mut self) -> Result<()> {
-            if unsafe { lv_poll(self.ptr) } < 0 {
-                return Err("PipeWire stream disconnected".into());
+            match unsafe { lv_poll(self.ptr) } {
+                -2 => Err("Virtual display resolution is outside the supported range".into()),
+                n if n < 0 => Err("PipeWire stream disconnected".into()),
+                _ => Ok(()),
+            }
+        }
+    }
+    impl Source<Frame> {
+        pub fn resize(&mut self, (w, h): (u32, u32)) -> Result<()> {
+            if unsafe { lv_resize(self.ptr, w, h) } < 0 {
+                return Err("PipeWire could not update the virtual display mode".into());
             }
             Ok(())
         }
@@ -53,7 +63,12 @@ mod pw {
         h: u32,
         stride: u32,
         rgb: i32,
-    ) {
+        virtual_display: i32,
+    ) -> i32 {
+        let (long, short) = config::MAX_VIRTUAL_DISPLAY;
+        if virtual_display != 0 && (w.max(h) > long || w.min(h) > short || w < 2 || h < 2) {
+            return -1;
+        }
         let f = &mut *user;
         f.width = w;
         f.height = h;
@@ -69,6 +84,7 @@ mod pw {
                 pixel.swap(0, 2)
             }
         }
+        0
     }
     #[no_mangle]
     unsafe extern "C" fn lv_audio(user: *mut Samples, ptr: *mut f32, len: usize, play: i32) {
@@ -89,7 +105,7 @@ pub fn play(q: Samples) -> Result<Worker> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let worker = thread::spawn(move || {
-        let mut sound = pw::Source::new(-1, 0, 2, q).map_err(|e| e.to_string())?;
+        let mut sound = pw::Source::new(-1, 0, 2, q, (0, 0)).map_err(|e| e.to_string())?;
         while !flag.load(Ordering::Acquire) {
             sound.poll().map_err(|e| e.to_string())?;
             thread::sleep(Duration::from_millis(3));
@@ -223,10 +239,18 @@ fn viewer_window(pic: &gtk::Picture) -> gtk::Window {
     pic.add_controller(click);
     win
 }
-async fn start(addr: Option<SocketAddrV4>, audio: bool) -> Result<Stream> {
+fn virtual_size((w, h): (u32, u32)) -> (u32, u32) {
+    let (long, short) = config::MAX_VIRTUAL_DISPLAY;
+    let (max_w, max_h) = if w >= h { (long, short) } else { (short, long) };
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
+    let side = |n| ((n as f64 * scale).round() as u32).max(320) & !1;
+    (side(w), side(h))
+}
+
+async fn start(addr: Option<SocketAddrV4>, audio: bool, virtual_display: bool) -> Result<Stream> {
     let Some(addr) = addr else {
         let frames = receive::Picture::default();
-        let worker = receive::listen(frames.clone(), audio)?;
+        let worker = receive::listen(frames.clone())?;
         let pic = gtk::Picture::new();
         let win = viewer_window(&pic);
         win.present();
@@ -237,39 +261,68 @@ async fn start(addr: Option<SocketAddrV4>, audio: bool) -> Result<Stream> {
         });
     };
     let portal = Screencast::new().await?;
+    let kind = if virtual_display {
+        if !portal.available_source_types().await?.contains(SourceType::Virtual) {
+            return Err("This desktop portal does not support virtual displays".into());
+        }
+        SourceType::Virtual
+    } else {
+        SourceType::Monitor
+    };
     let session = portal.create_session().await?;
-    portal
-        .select_sources(
-            &session,
-            CursorMode::Embedded,
-            SourceType::Monitor.into(),
-            false,
-            None,
-            PersistMode::DoNot,
-        )
-        .await?
-        .response()?;
-    let response = portal
-        .start(&session, &WindowIdentifier::default())
-        .await?
-        .response()?;
-    let node = response
-        .streams()
-        .first()
-        .ok_or("No monitor selected")?
-        .pipe_wire_node_id();
-    let remote = portal.open_pipe_wire_remote(&session).await?;
+    let open = async {
+        portal
+            .select_sources(&session, CursorMode::Embedded, kind.into(), false, None, PersistMode::DoNot)
+            .await?
+            .response()?;
+        let response = portal
+            .start(&session, &WindowIdentifier::default())
+            .await?
+            .response()?;
+        let stream = response.streams().first().ok_or("No monitor selected")?;
+        if virtual_display && stream.source_type().is_some_and(|ty| ty != kind) {
+            return Err("The portal did not create a virtual display".into());
+        }
+        let node = stream.pipe_wire_node_id();
+        let remote = portal.open_pipe_wire_remote(&session).await?;
+        Ok::<_, Box<dyn std::error::Error>>((node, remote))
+    }.await;
+    let (node, remote) = match open {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(e);
+        }
+    };
     let worker = Worker::start(addr, audio, move |samples| {
-        let mut video = pw::Source::new(remote.into_raw_fd(), node, 0, Frame::default())?;
-        let mut sound = samples.map(|q| pw::Source::new(-1, 0, 1, q)).transpose()?;
-        Ok(Box::new(move |frame, _, _| {
+        let mut remote = Some(remote);
+        let mut video: Option<pw::Source<Frame>> = None;
+        let mut requested = (0, 0);
+        let mut sound = samples.map(|q| pw::Source::new(-1, 0, 1, q, (0, 0))).transpose()?;
+        Ok(Box::new(move |frame, viewport, _| {
+            if let Some(s) = &mut sound {
+                s.poll()?;
+            }
+            // Wait for the first receiver reply before negotiating a new output.
+            let size = if virtual_display {
+                let Some(bounds) = viewport else { return Ok(()) };
+                virtual_size(bounds)
+            } else {
+                (0, 0)
+            };
+            if let Some(fd) = remote.take() {
+                video = Some(pw::Source::new(fd.into_raw_fd(), node, 0, Frame::default(), size)?);
+                requested = size;
+            }
+            let video = video.as_mut().unwrap();
+            if size != requested {
+                video.resize(size)?;
+                requested = size;
+            }
             video.poll()?;
             if video.data.width != 0 {
                 std::mem::swap(frame, &mut video.data);
                 video.data.width = 0;
-            }
-            if let Some(s) = &mut sound {
-                s.poll()?;
             }
             Ok(())
         }))
@@ -431,9 +484,8 @@ pub fn run() -> Result<()> {
         footer.set_valign(gtk::Align::End);
         panel.append(&footer);
         footer.append(&hint);
-        let sound = gtk::CheckButton::with_label("Play audio");
-        sound.set_active(true);
-        footer.append(&sound);
+        let virtual_display = gtk::CheckButton::with_label("Virtual Display");
+        footer.append(&virtual_display);
         let split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         split.add_css_class("linked");
         split.add_css_class("lv-share");
@@ -469,7 +521,7 @@ pub fn run() -> Result<()> {
             let picker_box = picker_box.clone();
             let list = list.clone();
             let split = split.downgrade();
-            let sound = sound.clone();
+            let virtual_display = virtual_display.clone();
             let button = button.downgrade();
             move |active: bool, msg: &str| {
                 let Some(mode) = receive.upgrade() else {
@@ -483,8 +535,8 @@ pub fn run() -> Result<()> {
                 footer.set_vexpand(mode.is_active());
                 picker_box.set_sensitive(!active);
                 hint.set_text(discovery::hint(mode.is_active()));
-                sound.set_visible(mode.is_active());
-                sound.set_sensitive(!active);
+                virtual_display.set_visible(!mode.is_active());
+                virtual_display.set_sensitive(!active);
                 if let Some(b) = split.upgrade() {
                     b.set_visible(!active && !mode.is_active());
                     b.set_sensitive(!active && list.selected_row().is_some());
@@ -534,6 +586,7 @@ pub fn run() -> Result<()> {
                 return;
             }
             let receiving = rx.upgrade().is_some_and(|b| b.is_active());
+            let extend = !receiving && virtual_display.is_active();
             let url = if receiving {
                 None
             } else {
@@ -552,21 +605,18 @@ pub fn run() -> Result<()> {
                 true,
                 if receiving {
                     "Starting receiver"
+                } else if extend {
+                    "Creating virtual display…"
                 } else {
                     "Select a monitor"
                 },
             );
             b.set_sensitive(false);
-            let audio = if receiving {
-                sound.is_active()
-            } else {
-                include_audio
-            };
             let refresh = refresh.clone();
             let current = current.clone();
             let weak = weak.clone();
             glib::spawn_future_local(async move {
-                let result = start(url, audio).await;
+                let result = start(url, include_audio, extend).await;
                 if weak.upgrade().is_none() {
                     return;
                 }

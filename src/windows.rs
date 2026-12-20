@@ -287,7 +287,7 @@ fn start(target: Option<(Ipv4Addr, isize)>, audio: bool, theme: ElementTheme) ->
         });
     }
     let picture = receive::Picture::default();
-    let worker = receive::listen(picture.clone(), audio)?;
+    let worker = receive::listen(picture.clone())?;
     let view = create_view(picture, theme)?;
     unsafe {
         ShowWindow(view.hwnd, SW_SHOW);
@@ -554,7 +554,6 @@ pub fn run() -> Result<()> {
         }
         let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
         show_devices(&selector, &empty, vec![])?;
-        let audio: ToggleButton = root.FindName(HSTRING::from("Audio"))?.cast()?;
         let share: SplitButton = root.FindName(HSTRING::from("Share"))?.cast()?;
         let with_audio: MenuFlyoutItem = share
             .Flyout()?
@@ -578,13 +577,11 @@ pub fn run() -> Result<()> {
             let button = button.clone();
             let status = status.clone();
             let send = send.clone();
-            let audio = audio.clone();
             move |active: bool, msg: &str| -> windows::core::Result<()> {
                 let rx = receive.IsChecked()?.Value()?;
                 visible(&picker_box, !rx)?;
                 visible(&monitor, !rx)?;
                 monitor.cast::<Control>()?.SetIsEnabled(!active)?;
-                visible(&audio, rx)?;
                 visible(&share, !rx && !active)?;
                 visible(&button, rx || active)?;
                 selector.cast::<Control>()?.SetIsEnabled(
@@ -596,7 +593,6 @@ pub fn run() -> Result<()> {
                 send.cast::<Control>()?.SetIsEnabled(!active)?;
                 receive.cast::<Control>()?.SetIsEnabled(!active)?;
                 hint.SetText(HSTRING::from(discovery::hint(rx)))?;
-                audio.cast::<Control>()?.SetIsEnabled(!active)?;
                 let label = TextBlock::new()?;
                 label.SetText(HSTRING::from(if active {
                     "Stop"
@@ -638,12 +634,7 @@ pub fn run() -> Result<()> {
                 }
                 Some((ip, *id))
             };
-            let sound = if rx {
-                audio.IsChecked()?.Value()?
-            } else {
-                include_audio
-            };
-            match start(target, sound, theme_root.ActualTheme()?) {
+            match start(target, include_audio, theme_root.ActualTheme()?) {
                 Ok(stream) => {
                     STATE.set(Some(stream));
                     refresh(

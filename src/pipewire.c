@@ -14,10 +14,11 @@ struct source {
     struct spa_video_info_raw format;
     void *user;
     int mode; // 0: desktop, 1: sink monitor, 2: playback
+    int virtual_display;
     int failed;
 };
 
-extern void lv_pixels(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, int);
+extern int lv_pixels(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, int, int);
 extern void lv_audio(void *, float *, size_t, int);
 
 static void format_changed(void *arg, uint32_t id, const struct spa_pod *param) {
@@ -53,7 +54,8 @@ static void process(void *arg) {
                 (uint64_t)(h - 1) * stride + w * 4 <= c->size) {
                 int rgb = s->format.format == SPA_VIDEO_FORMAT_RGBx ||
                           s->format.format == SPA_VIDEO_FORMAT_RGBA;
-                lv_pixels(s->user, ptr, w, h, stride, rgb);
+                if (lv_pixels(s->user, ptr, w, h, stride, rgb, s->virtual_display) < 0)
+                    s->failed = 2;
             }
         }
     }
@@ -75,7 +77,40 @@ void lv_free(struct source *s) {
 
 void lv_init(void) { pw_init(NULL, NULL); }
 
-struct source *lv_new(int fd, uint32_t node, int mode, void *user) {
+// Offer an exact mode first for resizable outputs. A compositor with a
+// fixed-size output can still negotiate the second format.
+static uint32_t video_formats(struct spa_pod_builder *builder, const struct spa_pod **params,
+                              uint32_t w, uint32_t h) {
+    uint32_t count = 0;
+    struct spa_rectangle preferred = (w && h) ? SPA_RECTANGLE(w, h) : SPA_RECTANGLE(1920, 1080);
+    if (w && h) {
+        params[count++] = spa_pod_builder_add_object(builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx,
+                SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+            SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&preferred));
+    }
+    params[count++] = spa_pod_builder_add_object(builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
+            &preferred, &SPA_RECTANGLE(2,2), &SPA_RECTANGLE(16384,16384)));
+    return count;
+}
+
+int lv_resize(struct source *s, uint32_t w, uint32_t h) {
+    if (!s->virtual_display || !w || !h) return -1;
+    uint8_t bytes[1024];
+    struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(bytes, sizeof(bytes));
+    const struct spa_pod *params[2];
+    uint32_t count = video_formats(&builder, params, w, h);
+    return pw_stream_update_params(s->stream, params, count);
+}
+
+struct source *lv_new(int fd, uint32_t node, int mode, void *user, uint32_t w, uint32_t h) {
     struct source *s = calloc(1, sizeof(*s));
     if (!s) { if (fd >= 0) close(fd); return NULL; }
     s->mode = mode;
@@ -85,7 +120,8 @@ struct source *lv_new(int fd, uint32_t node, int mode, void *user) {
     struct pw_loop *loop = pw_main_loop_get_loop(s->loop);
     uint8_t bytes[1024];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(bytes, sizeof(bytes));
-    const struct spa_pod *format;
+    const struct spa_pod *params[2];
+    uint32_t count = 1;
     if (!mode) {
         s->context = pw_context_new(loop, NULL, 0);
         if (!s->context) goto fail;
@@ -96,13 +132,8 @@ struct source *lv_new(int fd, uint32_t node, int mode, void *user) {
             PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", NULL));
         if (!s->stream) goto fail;
         pw_stream_add_listener(s->stream, &s->hook, &events, s);
-        format = spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx,
-                SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
-            SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
-                &SPA_RECTANGLE(1920,1080), &SPA_RECTANGLE(2,2), &SPA_RECTANGLE(16384,16384)));
+        s->virtual_display = w && h;
+        count = video_formats(&builder, params, w, h);
     } else {
         struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
             PW_KEY_MEDIA_CATEGORY, mode == 1 ? "Capture" : "Playback",
@@ -110,13 +141,13 @@ struct source *lv_new(int fd, uint32_t node, int mode, void *user) {
         if (mode == 1) pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
         s->stream = pw_stream_new_simple(loop, "Local View", props, &events, s);
         if (!s->stream) goto fail;
-        format = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat,
+        params[0] = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat,
             &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .rate = 48000,
                 .channels = 2, .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR }));
         node = PW_ID_ANY;
     }
     if (pw_stream_connect(s->stream, mode == 2 ? PW_DIRECTION_OUTPUT : PW_DIRECTION_INPUT,
-            node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, &format, 1) < 0) goto fail;
+            node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, count) < 0) goto fail;
     return s;
 fail:
     if (fd >= 0) close(fd);
@@ -126,5 +157,6 @@ fail:
 
 int lv_poll(struct source *s) {
     if (pw_loop_iterate(pw_main_loop_get_loop(s->loop), 0) < 0) return -1;
+    if (s->failed == 2) return -2;
     return s->failed || pw_stream_get_state(s->stream, NULL) <= PW_STREAM_STATE_UNCONNECTED ? -1 : 0;
 }
