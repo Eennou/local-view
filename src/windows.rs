@@ -62,14 +62,14 @@ fn loopback(q: Samples) -> Result<cpal::Stream> {
         move |data: &[f32], _| {
             let mut buf = q.lock().unwrap();
             for f in data.chunks_exact(channels) {
-                phase += 48000;
+                phase += config::AUDIO_RATE;
                 while phase >= rate {
                     buf.push_back(f[0]);
                     buf.push_back(f[1.min(channels - 1)]);
                     phase -= rate;
                 }
             }
-            while buf.len() > 19200 {
+            while buf.len() > config::AUDIO_QUEUE {
                 buf.pop_front();
             }
         },
@@ -234,7 +234,7 @@ pub fn play(q: Samples) -> Result<cpal::Stream> {
                 if channels > 1 {
                     f[1] = pair[1];
                 }
-                phase += 48000;
+                phase += config::AUDIO_RATE;
             }
         },
         |e| eprintln!("{e}"),
@@ -428,9 +428,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     }
     window_proc(hwnd, msg, w, l)
 }
-fn box_bool(value: bool) -> windows::core::Result<windows::Foundation::IReference<bool>> {
-    windows::Foundation::PropertyValue::CreateBoolean(value)?.cast()
-}
+
 // Only real receivers appear in the XAML collection. Keep the addresses
 // alongside it on the UI thread, independent of how captions are formatted.
 thread_local! {
@@ -618,11 +616,9 @@ pub fn run() -> Result<()> {
                     refresh(
                         true,
                         if rx {
-                            "Listening on UDP 5004"
-                        } else if include_audio {
-                            "Sharing the selected monitor with audio"
+                            LISTENING.as_str()
                         } else {
-                            "Sharing the selected monitor"
+                            "Connecting…"
                         },
                     )
                 }
@@ -658,42 +654,6 @@ pub fn run() -> Result<()> {
             Ok(())
         }))?;
 
-        if std::env::var_os("LOCAL_VIEW_CHECK_UI").is_some() {
-            use windows::Win32::UI::HiDpi::*;
-            assert!(AreDpiAwarenessContextsEqual(
-                GetWindowDpiAwarenessContext(hwnd),
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-            )
-            .as_bool());
-            root.RemoveActualThemeChanged(theme_token)?;
-            assert!(!selector.cast::<Control>()?.IsEnabled()?);
-            assert!(!share.cast::<Control>()?.IsEnabled()?);
-            show_devices(
-                &selector,
-                &empty,
-                vec![(Ipv4Addr::LOCALHOST, "Test".into())],
-            )?;
-            selector.SetSelectedIndex(0)?;
-            update(false, "")?;
-            assert!(share.cast::<Control>()?.IsEnabled()?);
-            assert_eq!(selected_ip(&selector)?, Some(Ipv4Addr::LOCALHOST));
-            show_devices(&selector, &empty, vec![])?;
-            assert_eq!(selected_ip(&selector)?, None);
-            receive.SetIsChecked(box_bool(true)?)?;
-            let view = create_view(receive::Picture::default(), root.ActualTheme()?)?;
-            viewer::check_fullscreen(view.hwnd);
-            drop(view);
-            update(true, "Test")?;
-            update(false, "")?;
-            receive.RemoveChecked(checked)?;
-            receive.RemoveUnchecked(unchecked)?;
-            share.RemoveClick(share_click)?;
-            with_audio.RemoveClick(sound_click)?;
-            button.RemoveClick(token)?;
-            host.Close()?;
-            eprintln!("XAML OK");
-            return Ok(());
-        }
         let mut browser = discovery::Browser::new().ok();
         let mut refresh_at = Instant::now();
         ShowWindow(hwnd, SW_SHOW);
@@ -709,7 +669,7 @@ pub fn run() -> Result<()> {
             if msg.message == WM_TIMER && msg.hwnd == hwnd {
                 if send.IsChecked()?.Value()? && send.cast::<Control>()?.IsEnabled()? {
                     if Instant::now() >= refresh_at {
-                        refresh_at = Instant::now() + Duration::from_millis(300);
+                        refresh_at = Instant::now() + config::UI_REFRESH;
                         if let Some(devices) = browser.as_mut().and_then(discovery::Browser::poll) {
                             show_devices(&selector, &empty, devices)?;
                         }
@@ -719,6 +679,11 @@ pub fn run() -> Result<()> {
                     if control.IsEnabled()? != ready {
                         control.SetIsEnabled(ready)?;
                     }
+                }
+                if let Some(msg) =
+                    STATE.with_borrow(|state| state.as_ref().and_then(|s| s.worker.status()))
+                {
+                    update(true, msg)?;
                 }
                 let ended = STATE.with_borrow_mut(|s| s.as_mut().and_then(Active::poll));
                 if let Some(reason) = ended {

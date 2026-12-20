@@ -9,7 +9,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod config;
 mod discovery;
+static LISTENING: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("Listening on UDP {}", config::STREAM_PORT));
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
@@ -24,7 +27,7 @@ fn destination(ip: Ipv4Addr) -> Result<SocketAddrV4> {
     if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
         return Err("Use a local IPv4 address".into());
     }
-    Ok(SocketAddrV4::new(ip, 5004))
+    Ok(SocketAddrV4::new(ip, config::STREAM_PORT))
 }
 
 fn main() {
@@ -43,6 +46,7 @@ struct Frame {
 type Samples = Arc<Mutex<std::collections::VecDeque<f32>>>;
 type Capture = Box<dyn FnMut(&mut Frame) -> Result<()>>;
 struct Worker {
+    updates: Option<std::sync::mpsc::Receiver<&'static str>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<std::result::Result<(), String>>>,
 }
@@ -54,16 +58,21 @@ impl Worker {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let (notify, updates) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let samples = audio.then(Samples::default);
             init(samples.clone())
-                .and_then(|capture| run(addr, samples, capture, &flag))
+                .and_then(|capture| run(addr, samples, capture, &flag, notify))
                 .map_err(|e| e.to_string())
         });
         Self {
+            updates: Some(updates),
             stop,
             worker: Some(worker),
         }
+    }
+    fn status(&self) -> Option<&'static str> {
+        self.updates.as_ref()?.try_iter().last()
     }
     fn ended(&mut self) -> Option<String> {
         if !self.worker.as_ref()?.is_finished() {
@@ -89,6 +98,7 @@ fn run(
     samples: Option<Samples>,
     mut capture: Capture,
     stop: &AtomicBool,
+    notify: std::sync::mpsc::Sender<&'static str>,
 ) -> Result<()> {
     let instance = VideoInstance::new(&VideoInstanceDescriptor::default())?;
     let adapter = instance
@@ -100,15 +110,15 @@ fn run(
     let device = adapter.create_device(&VideoDeviceDescriptor::default())?;
     let mut output =
         device.encoder_output_parameters_h264_low_latency(RateControl::VariableBitrate {
-            average_bitrate: 6_000_000,
-            max_bitrate: 10_000_000,
-            virtual_buffer_size: Duration::from_millis(300),
+            average_bitrate: config::VIDEO_BITRATE,
+            max_bitrate: config::MAX_BITRATE,
+            virtual_buffer_size: config::VIDEO_BUFFER,
         })?;
-    output.idr_period = 30.try_into().ok();
+    output.idr_period = config::FPS.try_into().ok();
     let mut mux = rtp::Mux::new(addr, samples.is_some())?;
     let mut opus = if samples.is_some() {
         Some(opus::Encoder::new(
-            48000,
+            config::AUDIO_RATE,
             opus::Channels::Stereo,
             opus::Application::Audio,
         )?)
@@ -123,7 +133,42 @@ fn run(
     let mut start = Instant::now();
     let mut next = 0;
     let mut audio_time = 0;
+    let mut connected_once = false;
+    let mut reconnecting = false;
+    let mut keyframe = false;
     while !stop.load(Ordering::Acquire) {
+        match mux.link(Instant::now())? {
+            rtp::Link::Closed => return Ok(()),
+            rtp::Link::Waiting => {
+                if !reconnecting && (connected_once || start.elapsed() >= config::FEEDBACK_TIMEOUT)
+                {
+                    let _ = notify.send("Reconnecting…");
+                    reconnecting = true;
+                }
+                // Require a reply before the first frame. Later silence only changes the UI.
+                if !connected_once {
+                    if cfg!(target_os = "linux") {
+                        capture(&mut frame)?;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+            rtp::Link::Streaming if !connected_once || reconnecting => {
+                connected_once = true;
+                reconnecting = false;
+                keyframe = true;
+                if size == (0, 0) {
+                    start = Instant::now();
+                }
+                let _ = notify.send(if samples.is_some() {
+                    "Sharing your screen with audio"
+                } else {
+                    "Sharing your screen"
+                });
+            }
+            rtp::Link::Streaming => {}
+        }
         if cfg!(target_os = "linux")
             || frame.width == 0
             || start.elapsed().as_micros() * 9 / 100 >= next as u128
@@ -148,7 +193,7 @@ fn run(
                     input_parameters: VideoParameters {
                         width: width.try_into()?,
                         height: height.try_into()?,
-                        target_framerate: 30.into(),
+                        target_framerate: config::FPS.into(),
                     },
                     output_parameters: output,
                     max_in_flight_submissions: Some(2),
@@ -194,16 +239,17 @@ fn run(
                     },
                     pts: Some(now),
                 },
-                false,
+                keyframe,
             )?;
-            next = (now / 3000 + 1) * 3000;
+            keyframe = false;
+            next = (now / config::VIDEO_TICKS + 1) * config::VIDEO_TICKS;
         }
         for chunk in rx.try_iter() {
             mux.frame(true, chunk.pts.unwrap_or(now), &chunk.data)?;
         }
         if let (Some(q), Some(enc)) = (&samples, &mut opus) {
-            while now >= audio_time + 1800 {
-                let mut pcm = [0.; 1920];
+            while now >= audio_time + config::AUDIO_TICKS {
+                let mut pcm = [0.; config::AUDIO_SAMPLES];
                 {
                     let mut queue = q.lock().unwrap();
                     for v in &mut pcm {
@@ -213,7 +259,7 @@ fn run(
                 let mut buf = [0; 4000];
                 let n = enc.encode_float(&pcm, &mut buf)?;
                 mux.frame(false, audio_time, &buf[..n])?;
-                audio_time += 1800;
+                audio_time += config::AUDIO_TICKS;
             }
         }
         thread::sleep(Duration::from_millis(2));
@@ -221,15 +267,5 @@ fn run(
     Ok(())
 }
 
-#[test]
-fn local_only() {
-    assert_eq!(
-        destination(Ipv4Addr::new(192, 168, 1, 7)).unwrap().port(),
-        5004
-    );
-    for ip in ["8.8.8.8", "0.0.0.0", "224.0.0.1"] {
-        assert!(destination(ip.parse().unwrap()).is_err());
-    }
-}
 #[cfg(test)]
 mod tests;

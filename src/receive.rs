@@ -7,7 +7,7 @@ use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
 
-const IDLE: Duration = Duration::from_secs(2);
+use crate::config::VIDEO_IDLE as IDLE;
 pub const WAITING: &str = "Waiting for sender";
 pub type Picture = Arc<Mutex<Playback>>;
 #[derive(Default)]
@@ -65,7 +65,7 @@ fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
 }
 
 pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
-    let socket = UdpSocket::bind("0.0.0.0:5004")?;
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, config::STREAM_PORT))?;
     // Keep IDR bursts queued while the driver submits the preceding frame.
     socket2::SockRef::from(&socket).set_recv_buffer_size(4 * 1024 * 1024)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -75,6 +75,7 @@ pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
         receive(socket, picture, sound, &flag, platform::play).map_err(|e| e.to_string())
     });
     Ok(Worker {
+        updates: None,
         worker: Some(worker),
         stop,
     })
@@ -140,21 +141,24 @@ pub(super) fn receive<P>(
             }
         },
     )?;
-    let mut audio = opus::Decoder::new(48000, opus::Channels::Stereo)?;
+    let mut audio = opus::Decoder::new(config::AUDIO_RATE, opus::Channels::Stereo)?;
     let samples = Samples::default();
     let mut playback = None;
     let mut packet = [0; 65536];
     let mut source = None;
+    let mut last_peer = None;
     let mut last = Instant::now();
     let mut seq = None;
     let mut video = Vec::new();
     let mut audio_pes = Vec::new();
     let mut synced = false;
-    let discovery = if socket.local_addr()?.port() == 5004 {
-        Some(
-            discovery::Responder::new()
-                .map_err(|e| format!("Cannot start receiver discovery on UDP 5006: {e}"))?,
-        )
+    let discovery = if socket.local_addr()?.port() == config::STREAM_PORT {
+        Some(discovery::Responder::new().map_err(|e| {
+            format!(
+                "Cannot start receiver discovery on UDP {}: {e}",
+                config::DISCOVERY_PORT
+            )
+        })?)
     } else {
         None
     };
@@ -181,16 +185,24 @@ pub(super) fn receive<P>(
             {
                 continue
             }
+            Err(e) if rtp::transient(&e) => continue,
             Err(e) => return Err(e.into()),
         };
         let std::net::IpAddr::V4(ip) = from.ip() else {
             continue;
         };
-        if !(ip.is_private() || ip.is_loopback() || ip.is_link_local())
-            || !(200..=1328).contains(&n)
-            || packet[..2] != [128, 33]
-            || (n - 12) % 188 != 0
-        {
+        if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
+            continue;
+        }
+        if n == 8 && &packet[..4] == rtp::PING {
+            let id = [packet[4], packet[5], packet[6], packet[7]];
+            if source.is_none() || source == Some((from, id)) {
+                last_peer = Some((from, id));
+                let _ = socket.send_to(&rtp::signal(rtp::ALIVE, id), from);
+            }
+            continue;
+        }
+        if !(200..=1328).contains(&n) || packet[..2] != [128, 33] || (n - 12) % 188 != 0 {
             continue;
         }
         let id = (from, [packet[8], packet[9], packet[10], packet[11]]);
@@ -199,6 +211,7 @@ pub(super) fn receive<P>(
                 continue;
             }
             source = Some(id);
+            last_peer = Some(id);
             seq = None;
         }
         last = Instant::now();
@@ -264,7 +277,7 @@ pub(super) fn receive<P>(
                 let size = 6 + u16::from_be_bytes([audio_pes[4], audio_pes[5]]) as usize;
                 if audio_pes.len() >= size {
                     if let Some(bytes) = opus_data(&audio_pes[..size]) {
-                        let mut pcm = [0.; 1920];
+                        let mut pcm = [0.; config::AUDIO_SAMPLES];
                         if let Ok(count) = audio.decode_float(bytes, &mut pcm, false) {
                             if playback.is_none() {
                                 playback = Some(play(samples.clone())?);
@@ -279,6 +292,12 @@ pub(super) fn receive<P>(
                     audio_pes.clear();
                 }
             }
+        }
+    }
+    // Only a local Stop or closing the viewer sets the stop flag. Silence is not a close.
+    if let Some((peer, id)) = last_peer {
+        for _ in 0..3 {
+            let _ = socket.send_to(&rtp::signal(rtp::CLOSED, id), peer);
         }
     }
     Ok(())

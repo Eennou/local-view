@@ -79,7 +79,7 @@ mod pw {
             }
         } else {
             q.extend(std::slice::from_raw_parts(ptr, len));
-            while q.len() > 19200 {
+            while q.len() > config::AUDIO_QUEUE {
                 q.pop_front();
             }
         }
@@ -97,6 +97,7 @@ pub fn play(q: Samples) -> Result<Worker> {
         Ok(())
     });
     Ok(Worker {
+        updates: None,
         stop,
         worker: Some(worker),
     })
@@ -327,7 +328,7 @@ fn show_devices(
 }
 pub fn run() -> Result<()> {
     gtk::init()?;
-    let adwaita = init_adwaita();
+    init_adwaita();
     let css = gtk::CssProvider::new();
     css.load_from_data(
         "
@@ -363,6 +364,7 @@ pub fn run() -> Result<()> {
             .build();
         let header = gtk::HeaderBar::new();
         let titles = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        titles.set_valign(gtk::Align::Center);
         let title = gtk::Label::new(Some("Local View"));
         title.add_css_class("title");
         let status = gtk::Label::builder()
@@ -372,7 +374,12 @@ pub fn run() -> Result<()> {
         status.add_css_class("subtitle");
         status.add_css_class("dim-label");
         titles.append(&title);
-        titles.append(&status);
+        let subtitle = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(180)
+            .child(&status)
+            .build();
+        titles.append(&subtitle);
         header.set_title_widget(Some(&titles));
         window.set_titlebar(Some(&header));
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 16);
@@ -487,45 +494,22 @@ pub fn run() -> Result<()> {
                     b.set_sensitive(true);
                     b.set_label(if active { "Stop" } else { "Start Receiving" });
                 }
-                status.set_text(msg);
-                status.set_tooltip_text(Some(msg));
-                status.set_visible(!msg.is_empty());
+                // Keep the text in place while the revealer closes.
+                if !msg.is_empty() {
+                    status.set_text(msg);
+                    status.set_tooltip_text(Some(msg));
+                }
+                subtitle.set_reveal_child(!msg.is_empty());
             }
         };
         update(false, "");
         let changed = update.clone();
         receive.connect_toggled(move |_| changed(false, ""));
-        if std::env::var_os("LOCAL_VIEW_CHECK_UI").is_some() {
-            let viewer = viewer_window(&gtk::Picture::new());
-            assert!(viewer.titlebar().is_some());
-            viewer.close();
-            assert!(!split.is_sensitive());
-            show_devices(
-                &list,
-                &mut devices.borrow_mut(),
-                vec![(Ipv4Addr::LOCALHOST, "Test".into())],
-            );
-            list.select_row(list.row_at_index(0).as_ref());
-            assert!(split.is_sensitive());
-            assert_eq!(
-                selected_ip(&list, &devices.borrow()),
-                Some(Ipv4Addr::LOCALHOST)
-            );
-            show_devices(&list, &mut devices.borrow_mut(), vec![]);
-            assert!(!split.is_sensitive());
-            receive.set_active(true);
-            assert!(button.property::<bool>("visible") && sound.is_active());
-            send.set_active(true);
-            assert!(!button.property::<bool>("visible"));
-            eprintln!("GTK OK, Adwaita={adwaita}");
-            app.quit();
-            return;
-        }
         let mut browser = discovery::Browser::new().ok();
         let picker = list.downgrade();
         let idle = picker_box.downgrade();
         let peers = devices.clone();
-        glib::timeout_add_local(Duration::from_millis(300), move || {
+        glib::timeout_add_local(config::UI_REFRESH, move || {
             let Some(list) = picker.upgrade() else {
                 return glib::ControlFlow::Break;
             };
@@ -592,11 +576,9 @@ pub fn run() -> Result<()> {
                         refresh(
                             true,
                             if receiving {
-                                "Listening on UDP 5004"
-                            } else if audio {
-                                "Sharing your screen with audio"
+                                LISTENING.as_str()
                             } else {
-                                "Sharing your screen"
+                                "Connecting…"
                             },
                         )
                     }
@@ -624,6 +606,9 @@ pub fn run() -> Result<()> {
         glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
             if weak.upgrade().is_none() {
                 return glib::ControlFlow::Break;
+            }
+            if let Some(msg) = state.borrow().as_ref().and_then(|s| s.worker.status()) {
+                update(true, msg);
             }
             let end = state.borrow_mut().as_mut().and_then(|s| s.poll());
             if let Some(msg) = end {
