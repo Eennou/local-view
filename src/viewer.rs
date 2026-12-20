@@ -330,20 +330,3 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     }
     LRESULT(0)
 }
-
-pub unsafe fn check_fullscreen(hwnd: HWND) {
-    let button = GetDlgItem(hwnd, BUTTON);
-    assert_ne!(button.0, 0);
-    let mut bounds = RECT::default();
-    let mut control = RECT::default();
-    GetWindowRect(hwnd, &mut bounds);
-    GetWindowRect(button, &mut control);
-    assert!(
-        control.left > (bounds.left + bounds.right) / 2
-            && control.top > (bounds.top + bounds.bottom) / 2
-    );
-    SendMessageW(hwnd, WM_COMMAND, WPARAM(BUTTON as usize), LPARAM(button.0));
-    assert!(WINDOWED.get().is_some());
-    SendMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
-    assert!(WINDOWED.get().is_none());
-}

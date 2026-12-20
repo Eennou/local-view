@@ -1,10 +1,47 @@
 //! One MPEG-TS program in RTP (static payload 33). All times use 90 kHz.
 use std::io;
+use std::time::Instant;
+
+use crate::config::{FEEDBACK_TIMEOUT, HEARTBEAT_INTERVAL};
+pub const PING: &[u8; 4] = b"LV2?";
+pub const ALIVE: &[u8; 4] = b"LV2+";
+pub const CLOSED: &[u8; 4] = b"LV2-";
+
+pub fn signal(kind: &[u8; 4], id: [u8; 4]) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(kind);
+    bytes[4..].copy_from_slice(&id);
+    bytes
+}
+pub enum Link {
+    Waiting,
+    Streaming,
+    Closed,
+}
+pub fn transient(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        WouldBlock
+            | TimedOut
+            | ConnectionRefused
+            | ConnectionReset
+            | ConnectionAborted
+            | NetworkDown
+            | NetworkUnreachable
+            | HostUnreachable
+            | AddrNotAvailable
+            | Interrupted
+            | NotConnected
+    )
+}
 use std::net::{SocketAddrV4, UdpSocket};
 
 pub struct Mux {
     socket: UdpSocket,
     seq: u16,
+    next_ping: Instant,
+    last_reply: Option<Instant>,
     ssrc: u32,
     cc: [u8; 4],
     audio: bool,
@@ -30,11 +67,14 @@ impl Mux {
     pub fn new(addr: SocketAddrV4, audio: bool) -> io::Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.connect(addr)?;
+        socket.set_nonblocking(true)?;
         let ssrc = std::collections::hash_map::RandomState::new();
         use std::hash::BuildHasher;
         let id = ssrc.hash_one(addr);
         Ok(Self {
             socket,
+            next_ping: Instant::now(),
+            last_reply: None,
             seq: id as u16,
             ssrc: (id >> 16) as u32,
             cc: [0; 4],
@@ -42,6 +82,38 @@ impl Mux {
             last_tables: None,
             timestamp: 0,
         })
+    }
+    // The connected socket filters replies by peer. The SSRC separates consecutive streams.
+    pub fn link(&mut self, now: Instant) -> io::Result<Link> {
+        let id = self.ssrc.to_be_bytes();
+        let mut buf = [0; 64];
+        for _ in 0..16 {
+            match self.socket.recv(&mut buf) {
+                Ok(8) if buf[..8] == signal(CLOSED, id) => return Ok(Link::Closed),
+                Ok(8) if buf[..8] == signal(ALIVE, id) => self.last_reply = Some(now),
+                Ok(_) => continue,
+                Err(e) if transient(&e) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if now >= self.next_ping {
+            self.next_ping = now + HEARTBEAT_INTERVAL;
+            if let Err(e) = self.socket.send(&signal(PING, id)) {
+                if !transient(&e) {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(
+            if self
+                .last_reply
+                .is_some_and(|t| now.duration_since(t) < FEEDBACK_TIMEOUT)
+            {
+                Link::Streaming
+            } else {
+                Link::Waiting
+            },
+        )
     }
     fn send(&mut self, ts: &[u8]) -> io::Result<()> {
         for chunk in ts.chunks(188 * 7) {
@@ -51,7 +123,11 @@ impl Mux {
             packet[4..8].copy_from_slice(&self.timestamp.to_be_bytes());
             packet[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
             packet[12..12 + chunk.len()].copy_from_slice(chunk);
-            self.socket.send(&packet[..12 + chunk.len()])?;
+            if let Err(e) = self.socket.send(&packet[..12 + chunk.len()]) {
+                if !transient(&e) {
+                    return Err(e);
+                }
+            }
             self.seq = self.seq.wrapping_add(1);
         }
         Ok(())
@@ -153,4 +229,34 @@ impl Mux {
         pes.extend(bytes);
         self.packetize(if video { 2 } else { 3 }, &pes, video.then_some(t))
     }
+}
+
+#[test]
+fn silence_retries_but_close_ends_the_session() {
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut mux = Mux::new(
+        SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            peer.local_addr().unwrap().port(),
+        ),
+        false,
+    )
+    .unwrap();
+    let now = Instant::now();
+    assert!(matches!(mux.link(now).unwrap(), Link::Waiting));
+    let mut ping = [0; 8];
+    let (_, sender) = peer.recv_from(&mut ping).unwrap();
+    let id = mux.ssrc.to_be_bytes();
+    assert_eq!(ping, signal(PING, id));
+    peer.send_to(&signal(ALIVE, id), sender).unwrap();
+    assert!(matches!(mux.link(now).unwrap(), Link::Streaming));
+    let later = now + FEEDBACK_TIMEOUT;
+    assert!(matches!(mux.link(later).unwrap(), Link::Waiting));
+    peer.recv_from(&mut ping).unwrap();
+    peer.send_to(&signal(ALIVE, id), sender).unwrap();
+    assert!(matches!(mux.link(later).unwrap(), Link::Streaming));
+    peer.send_to(&signal(CLOSED, id), sender).unwrap();
+    assert!(matches!(mux.link(later).unwrap(), Link::Closed));
 }

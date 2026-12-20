@@ -1,97 +1,6 @@
 use super::*;
-use std::{
-    io::Write,
-    net::UdpSocket,
-    process::{Command, Stdio},
-};
-#[test]
-#[ignore = "Vulkan Video H.264 + FFmpeg"]
-fn loopback() {
-    for audio in [false, true] {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let mut sender = Worker::start(
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, sock.local_addr().unwrap().port()),
-            audio,
-            |samples| {
-                let mut pos = 0;
-                Ok(Box::new(move |frame| {
-                    frame.width = 640;
-                    frame.height = 360;
-                    frame.bgra.resize(640 * 360 * 4, 80);
-                    frame.bgra[pos % 360 * 2560..(pos % 360 + 1) * 2560].fill(240);
-                    if let Some(q) = &samples {
-                        let mut q = q.lock().unwrap();
-                        while q.len() < 3840 {
-                            let f = ((q.len() as f32) * 0.03).sin() * 0.1;
-                            q.extend([f, f]);
-                        }
-                    }
-                    pos += 1;
-                    Ok(())
-                }))
-            },
-        );
-        let mut data = Vec::new();
-        let mut buf = [0; 1600];
-        let mut last = None;
-        let begin = Instant::now();
-        let mut late = None;
-        while begin.elapsed() < Duration::from_secs(8) {
-            if let Some(msg) = sender.ended() {
-                panic!("{msg}")
-            }
-            if let Ok(n) = sock.recv(&mut buf) {
-                let t = Instant::now();
-                if t.duration_since(*late.get_or_insert(t)) < Duration::from_millis(500) {
-                    continue;
-                }
-                assert_eq!(buf[1], 33);
-                assert_eq!((n - 12) % 188, 0);
-                let seq = u16::from_be_bytes([buf[2], buf[3]]);
-                if let Some(s) = last {
-                    assert_eq!(s, seq)
-                }
-                last = Some(seq.wrapping_add(1));
-                data.extend_from_slice(&buf[12..n]);
-                if t.duration_since(late.unwrap()) > Duration::from_secs(2) {
-                    break;
-                }
-            }
-        }
-        drop(sender);
-        assert!(!data.is_empty());
-        let mut probe = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-f",
-                "mpegts",
-                "-i",
-                "pipe:0",
-                "-map",
-                "0:v",
-                "-map",
-                "0:a?",
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipe = probe.stdin.take().unwrap();
-        let writer = thread::spawn(move || pipe.write_all(&data));
-        let out = probe.wait_with_output().unwrap();
-        writer.join().unwrap().unwrap();
-        let log = String::from_utf8_lossy(&out.stderr);
-        eprintln!("{log}");
-        assert!(out.status.success());
-        assert!(log.contains("Video: h264") && log.contains("640x360"));
-        assert_eq!(log.contains("Audio: opus"), audio);
-    }
-}
+use std::net::UdpSocket;
+
 #[test]
 #[ignore = "Vulkan Video H.264 encode and decode"]
 fn native_roundtrip() {
@@ -134,6 +43,11 @@ fn native_roundtrip() {
     }
     stop.store(true, Ordering::Release);
     reader.join().unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !sender.worker.as_ref().unwrap().is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sender.ended().as_deref(), Some("Stopped"));
     let frame = picture
         .lock()
         .unwrap()

@@ -1,16 +1,17 @@
 //! A sender broadcasts a small query. Ready receivers reply directly to its
 //! ephemeral port. The destination comes from the packet source, never its body.
+use crate::config::{
+    DISCOVERY_INTERVAL as PERIOD, DISCOVERY_PORT as PORT, RECEIVER_TTL as TTL, STREAM_PORT,
+};
 use std::{
     collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    time::{Duration, Instant},
+    time::Instant,
 };
-const PORT: u16 = 5006;
-const QUERY: &[u8] = b"LocalView/1 discover RTP 5004";
-const REPLY: &[u8] = b"LocalView/1 ready ";
-const PERIOD: Duration = Duration::from_secs(2);
-const TTL: Duration = Duration::from_secs(7);
+static QUERY: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("LocalView/2 discover RTP {STREAM_PORT}"));
+const REPLY: &[u8] = b"LocalView/2 ready ";
 
 fn local(addr: SocketAddr) -> Option<Ipv4Addr> {
     let SocketAddr::V4(addr) = addr else {
@@ -66,7 +67,7 @@ impl Responder {
             let Ok((len, addr)) = self.socket.recv_from(&mut buf) else {
                 break;
             };
-            if ready && &buf[..len] == QUERY && local(addr).is_some() {
+            if ready && &buf[..len] == QUERY.as_bytes() && local(addr).is_some() {
                 let _ = self.socket.send_to(&self.response, addr);
             }
         }
@@ -101,9 +102,10 @@ impl Browser {
     pub fn poll(&mut self) -> Option<Devices> {
         let now = Instant::now();
         if self.last.is_none_or(|t| now.duration_since(t) >= PERIOD) {
-            let _ = self
-                .socket
-                .send_to(QUERY, SocketAddrV4::new(Ipv4Addr::BROADCAST, PORT));
+            let _ = self.socket.send_to(
+                QUERY.as_bytes(),
+                SocketAddrV4::new(Ipv4Addr::BROADCAST, PORT),
+            );
             self.last = Some(now);
         }
         self.collect(now, PORT)
@@ -154,7 +156,7 @@ fn discovery_cycle() {
     let query = |browser: &Browser, ready| {
         browser
             .socket
-            .send_to(QUERY, (Ipv4Addr::LOCALHOST, port))
+            .send_to(QUERY.as_bytes(), (Ipv4Addr::LOCALHOST, port))
             .unwrap();
         server.poll(ready);
     };
