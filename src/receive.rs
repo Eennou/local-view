@@ -1,0 +1,229 @@
+use super::*;
+use gpu_video::{EncodedInputChunk, OutputFrame, RawFrameData};
+use std::net::UdpSocket;
+
+pub type Picture = Arc<Mutex<Option<Frame>>>;
+
+pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
+    let socket = UdpSocket::bind("0.0.0.0:5004")?;
+    // Keep IDR bursts queued while the driver submits the preceding frame.
+    socket2::SockRef::from(&socket).set_recv_buffer_size(4 * 1024 * 1024)?;
+    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let worker = thread::spawn(move || {
+        receive(socket, picture, sound, &flag, platform::play).map_err(|e| e.to_string())
+    });
+    Ok(Worker {
+        worker: Some(worker),
+        stop,
+    })
+}
+
+pub(super) fn receive<P>(
+    socket: UdpSocket,
+    picture: Picture,
+    sound: bool,
+    stop: &AtomicBool,
+    play: impl Fn(Samples) -> Result<P>,
+) -> Result<()> {
+    let instance = VideoInstance::new(&VideoInstanceDescriptor::default())?;
+    let adapter = instance.create_adapter(&VideoAdapterDescriptor {
+        supports_decoding: true,
+        supports_encoding: false,
+    })?;
+    let device = adapter.create_device(&VideoDeviceDescriptor::default())?;
+    let mut decoder = device.create_bytes_decoder_h264(
+        DecoderParameters::default(),
+        move |out: OutputFrame<RawFrameData>| {
+            let RawFrameData {
+                width,
+                height,
+                frame,
+            } = out.data;
+            let n = width as usize * height as usize;
+            if n > 8192 * 4320 || frame.len() < n + n / 2 {
+                return;
+            }
+            let (y_plane, uv_plane) = frame.split_at(n);
+            let image = yuv::YuvBiPlanarImage {
+                width,
+                height,
+                y_stride: width,
+                uv_stride: width,
+                y_plane,
+                uv_plane,
+            };
+            let mut bgra = vec![0; n * 4];
+            if yuv::yuv_nv12_to_bgra(
+                &image,
+                &mut bgra,
+                width * 4,
+                yuv::YuvRange::Limited,
+                yuv::YuvStandardMatrix::Bt709,
+                yuv::YuvConversionMode::Balanced,
+            )
+            .is_ok()
+            {
+                *picture.lock().unwrap() = Some(Frame {
+                    width,
+                    height,
+                    bgra,
+                });
+            }
+        },
+    )?;
+    let mut audio = opus::Decoder::new(48000, opus::Channels::Stereo)?;
+    let samples = Samples::default();
+    let mut playback = None;
+    let mut packet = [0; 65536];
+    let mut source = None;
+    let mut last = Instant::now();
+    let mut seq = None;
+    let mut video = Vec::new();
+    let mut audio_pes = Vec::new();
+    let mut synced = false;
+    let discovery = if socket.local_addr()?.port() == 5004 {
+        Some(
+            discovery::Responder::new()
+                .map_err(|e| format!("Cannot start receiver discovery on UDP 5006: {e}"))?,
+        )
+    } else {
+        None
+    };
+    while !stop.load(Ordering::Acquire) {
+        if let Some(server) = &discovery {
+            server.poll(source.is_none() || last.elapsed() >= Duration::from_secs(2));
+        }
+        let (n, from) = match socket.recv_from(&mut packet) {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let std::net::IpAddr::V4(ip) = from.ip() else {
+            continue;
+        };
+        if !(ip.is_private() || ip.is_loopback() || ip.is_link_local())
+            || !(200..=1328).contains(&n)
+            || packet[..2] != [128, 33]
+            || (n - 12) % 188 != 0
+        {
+            continue;
+        }
+        let id = (from, [packet[8], packet[9], packet[10], packet[11]]);
+        if source != Some(id) {
+            if source.is_some() && last.elapsed() < Duration::from_secs(2) {
+                continue;
+            }
+            source = Some(id);
+            seq = None;
+        }
+        last = Instant::now();
+        let number = u16::from_be_bytes([packet[2], packet[3]]);
+        if seq != Some(number) {
+            video.clear();
+            audio_pes.clear();
+            synced = false;
+        }
+        seq = Some(number.wrapping_add(1));
+        for ts in packet[12..n].chunks_exact(188) {
+            if ts[0] != 0x47 || ts[1] & 128 != 0 || ts[3] & 16 == 0 {
+                continue;
+            }
+            let pid = u16::from_be_bytes([ts[1] & 31, ts[2]]);
+            let offset = if ts[3] & 32 != 0 {
+                5 + ts[4] as usize
+            } else {
+                4
+            };
+            if offset >= 188 {
+                continue;
+            }
+            let data = &ts[offset..];
+            let start = ts[1] & 64 != 0;
+            // Local View uses fixed PIDs and one PES per encoded access unit.
+            if pid == 0x101 {
+                if start {
+                    if video
+                        .windows(4)
+                        .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == 7)
+                    {
+                        synced = true;
+                    }
+                    if synced && !video.is_empty() {
+                        decoder.decode(EncodedInputChunk {
+                            data: &video,
+                            pts: None,
+                        })?;
+                    }
+                    video.clear();
+                    if let Some(payload) = payload(data, 0xe0) {
+                        video.extend(payload);
+                    }
+                } else if !video.is_empty() {
+                    if video.len() + data.len() > 8 * 1024 * 1024 {
+                        video.clear();
+                        synced = false;
+                    } else {
+                        video.extend(data);
+                    }
+                }
+            } else if sound && pid == 0x102 {
+                if start {
+                    audio_pes.clear();
+                    if payload(data, 0xbd).is_none() {
+                        continue;
+                    }
+                } else if audio_pes.is_empty() {
+                    continue;
+                }
+                audio_pes.extend(data);
+                let size = 6 + u16::from_be_bytes([audio_pes[4], audio_pes[5]]) as usize;
+                if audio_pes.len() >= size {
+                    if let Some(bytes) = opus_data(&audio_pes[..size]) {
+                        let mut pcm = [0.; 1920];
+                        if let Ok(count) = audio.decode_float(bytes, &mut pcm, false) {
+                            if playback.is_none() {
+                                playback = Some(play(samples.clone())?);
+                            }
+                            let mut q = samples.lock().unwrap();
+                            q.extend(&pcm[..count * 2]);
+                            while q.len() > 11520 {
+                                q.pop_front();
+                            }
+                        }
+                    }
+                    audio_pes.clear();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn payload(pes: &[u8], kind: u8) -> Option<&[u8]> {
+    if pes.get(..4)? != [0, 0, 1, kind] {
+        return None;
+    }
+    pes.get(9 + *pes.get(8)? as usize..)
+}
+fn opus_data(pes: &[u8]) -> Option<&[u8]> {
+    let mut bytes = payload(pes, 0xbd)?.strip_prefix(&[127, 224])?;
+    let mut len = 0;
+    loop {
+        let (&n, rest) = bytes.split_first()?;
+        bytes = rest;
+        len += n as usize;
+        if n != 255 {
+            break;
+        }
+    }
+    bytes.get(..len)
+}
