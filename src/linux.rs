@@ -262,7 +262,7 @@ async fn start(addr: Option<SocketAddrV4>, audio: bool) -> Result<Stream> {
     let worker = Worker::start(addr, audio, move |samples| {
         let mut video = pw::Source::new(remote.into_raw_fd(), node, 0, Frame::default())?;
         let mut sound = samples.map(|q| pw::Source::new(-1, 0, 1, q)).transpose()?;
-        Ok(Box::new(move |frame| {
+        Ok(Box::new(move |frame, _, _| {
             video.poll()?;
             if video.data.width != 0 {
                 std::mem::swap(frame, &mut video.data);

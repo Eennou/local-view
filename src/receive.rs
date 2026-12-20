@@ -13,6 +13,7 @@ pub type Picture = Arc<Mutex<Playback>>;
 #[derive(Default)]
 pub struct Playback {
     bounds: (u32, u32),
+    resized: Option<Instant>,
     pub(super) pending: Option<Frame>,
     last_frame: Option<Instant>,
 }
@@ -23,7 +24,10 @@ pub enum Update {
 }
 impl Playback {
     pub fn poll(&mut self, w: i32, h: i32) -> Update {
-        if w > 0 && h > 0 {
+        if w > 0 && h > 0 && self.bounds != (w as u32, h as u32) {
+            if self.bounds != (0, 0) {
+                self.resized = Some(Instant::now());
+            }
             self.bounds = (w as u32, h as u32);
         }
         if self.last_frame.is_some_and(|last| last.elapsed() >= IDLE) {
@@ -95,6 +99,7 @@ pub(super) fn receive<P>(
     })?;
     let device = adapter.create_device(&VideoDeviceDescriptor::default())?;
     let mut resizer = Resizer::new();
+    let viewport = picture.clone();
     let mut decoder = device.create_bytes_decoder_h264(
         DecoderParameters::default(),
         move |out: OutputFrame<RawFrameData>| {
@@ -198,6 +203,17 @@ pub(super) fn receive<P>(
             let id = [packet[4], packet[5], packet[6], packet[7]];
             if source.is_none() || source == Some((from, id)) {
                 last_peer = Some((from, id));
+                let (bounds, changed) = {
+                    let p = viewport.lock().unwrap();
+                    (p.bounds, p.resized)
+                };
+                if bounds != (0, 0) && !changed.is_some_and(|t| t.elapsed() < config::RESIZE_DELAY) {
+                    let mut msg = [0; 12];
+                    msg[..8].copy_from_slice(&rtp::signal(rtp::RESIZE, id));
+                    msg[8..10].copy_from_slice(&(bounds.0.min(65535) as u16).to_be_bytes());
+                    msg[10..].copy_from_slice(&(bounds.1.min(65535) as u16).to_be_bytes());
+                    let _ = socket.send_to(&msg, from);
+                }
                 let _ = socket.send_to(&rtp::signal(rtp::ALIVE, id), from);
             }
             continue;

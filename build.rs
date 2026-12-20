@@ -11,6 +11,10 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
+        driver();
+    }
     if std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:app.manifest");
@@ -40,4 +44,29 @@ fn main() {
             .success());
         println!("cargo:rustc-link-arg={}", obj.display());
     }
+}
+
+fn driver() {
+    let (arch, digest) = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "x86_64" => ("x64", "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"),
+        "aarch64" => ("ARM64", "7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274"),
+        _ => return,
+    };
+    let url = format!("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-{arch}.Driver.Only.zip");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let status = std::process::Command::new("powershell.exe")
+        .current_dir(out)
+        .env("VDD_URL", url)
+        .env("VDD_HASH", digest)
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            if ((Test-Path driver.zip) -and (Get-FileHash driver.zip -Algorithm SHA256).Hash -eq $env:VDD_HASH) { exit 0 }
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -UseBasicParsing -Uri $env:VDD_URL -OutFile driver.part
+            if ((Get-FileHash driver.part -Algorithm SHA256).Hash -ne $env:VDD_HASH) { throw 'Virtual Display Driver SHA-256 mismatch' }
+            Move-Item -Force driver.part driver.zip
+        "#])
+        .status().expect("Windows PowerShell is required to fetch Virtual Display Driver");
+    assert!(status.success(), "Failed to fetch Virtual Display Driver 26.12.3");
 }
