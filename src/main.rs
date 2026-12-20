@@ -44,7 +44,7 @@ struct Frame {
     bgra: Vec<u8>,
 }
 type Samples = Arc<Mutex<std::collections::VecDeque<f32>>>;
-type Capture = Box<dyn FnMut(&mut Frame) -> Result<()>>;
+type Capture = Box<dyn FnMut(&mut Frame, Option<(u32, u32)>, &AtomicBool) -> Result<()>>;
 struct Worker {
     updates: Option<std::sync::mpsc::Receiver<&'static str>>,
     stop: Arc<AtomicBool>,
@@ -148,7 +148,7 @@ fn run(
                 // Require a reply before the first frame. Later silence only changes the UI.
                 if !connected_once {
                     if cfg!(target_os = "linux") {
-                        capture(&mut frame)?;
+                        capture(&mut frame, None, stop)?;
                     }
                     thread::sleep(Duration::from_millis(10));
                     continue;
@@ -173,7 +173,10 @@ fn run(
             || frame.width == 0
             || start.elapsed().as_micros() * 9 / 100 >= next as u128
         {
-            capture(&mut frame)?;
+            capture(&mut frame, mux.viewport, stop)?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
         }
         if frame.width == 0 {
             if start.elapsed() > Duration::from_secs(10) {
@@ -209,6 +212,7 @@ fn run(
                 }
             }
             size = (width, height);
+            keyframe = true;
             nv12.resize(width as usize * height as usize * 3 / 2, 0);
         }
         let now = (start.elapsed().as_micros() * 9 / 100) as u64;

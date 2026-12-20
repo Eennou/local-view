@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "virtual_display.rs"]
+mod virtual_display;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::cell::RefCell;
 use windows::Win32::Graphics::Gdi::*;
@@ -113,6 +116,14 @@ fn monitors() -> Vec<(isize, String)> {
     list
 }
 fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if monitor == 0 {
+        return virtual_display::capture(q);
+    }
+    desktop(q, monitor, None)
+}
+
+fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result<Capture> {
     let sound = q.map(loopback).transpose()?;
     unsafe {
         let mut info = MONITORINFO {
@@ -123,7 +134,14 @@ fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
             return Err("Monitor disconnected. Reopen Local View.".into());
         }
         let r = info.rcMonitor;
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if expected.is_some_and(|rect| rect != r) {
+            return Err("Virtual display changed during setup".into());
+        }
+        let w = r.right.checked_sub(r.left).filter(|&n| n > 0).ok_or("Invalid width")?;
+        let h = r.bottom.checked_sub(r.top).filter(|&n| n > 0).ok_or("Invalid height")?;
+        let bytes = (w as usize).checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4)).filter(|&n| n <= isize::MAX as usize)
+            .ok_or("Display buffer too large")?;
         let screen = GetDC(None);
         let mut desktop = Desktop {
             screen,
@@ -145,7 +163,7 @@ fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
         };
         desktop.bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
         desktop.previous = SelectObject(desktop.dc, desktop.bitmap);
-        Ok(Box::new(move |frame| {
+        Ok(Box::new(move |frame, _, _| {
             let _keep = (&desktop, &sound);
             let mut current = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -199,7 +217,7 @@ fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
             frame.bgra.clear();
             frame.bgra.extend_from_slice(std::slice::from_raw_parts(
                 bits.cast::<u8>(),
-                w as usize * h as usize * 4,
+                bytes,
             ));
             Ok(())
         }))
@@ -470,6 +488,15 @@ fn show_devices(
     selector.SetSelectedIndex(index)
 }
 pub fn run() -> Result<()> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--driver-license")) {
+        virtual_display::license();
+        return Ok(());
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--virtual-display")) {
+        return virtual_display::host();
+    }
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _manager = WindowsXamlManager::InitializeForCurrentThread()?;
@@ -513,7 +540,9 @@ pub fn run() -> Result<()> {
         let selector: Selector = root.FindName(HSTRING::from("Devices"))?.cast()?;
         let picker_box: UIElement = root.FindName(HSTRING::from("Picker"))?.cast()?;
         let monitor: Selector = root.FindName(HSTRING::from("Monitor"))?.cast()?;
-        let displays = monitors();
+        let mut displays = monitors();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        displays.push((0, "Virtual Display".into()));
         let items = monitor.cast::<ItemsControl>()?.Items()?;
         for (_, label) in &displays {
             items.Append(windows::Foundation::PropertyValue::CreateString(
@@ -603,6 +632,10 @@ pub fn run() -> Result<()> {
                 let Some((id, _)) = displays.get(monitor.SelectedIndex()? as usize) else {
                     return refresh(false, "Select a monitor");
                 };
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if *id == 0 && !virtual_display::confirm() {
+                    return Ok(());
+                }
                 Some((ip, *id))
             };
             let sound = if rx {

@@ -6,6 +6,7 @@ use crate::config::{FEEDBACK_TIMEOUT, HEARTBEAT_INTERVAL};
 pub const PING: &[u8; 4] = b"LV2?";
 pub const ALIVE: &[u8; 4] = b"LV2+";
 pub const CLOSED: &[u8; 4] = b"LV2-";
+pub const RESIZE: &[u8; 4] = b"LV2R";
 
 pub fn signal(kind: &[u8; 4], id: [u8; 4]) -> [u8; 8] {
     let mut bytes = [0; 8];
@@ -38,6 +39,7 @@ pub fn transient(e: &io::Error) -> bool {
 use std::net::{SocketAddrV4, UdpSocket};
 
 pub struct Mux {
+    pub viewport: Option<(u32, u32)>,
     socket: UdpSocket,
     seq: u16,
     next_ping: Instant,
@@ -72,6 +74,7 @@ impl Mux {
         use std::hash::BuildHasher;
         let id = ssrc.hash_one(addr);
         Ok(Self {
+            viewport: None,
             socket,
             next_ping: Instant::now(),
             last_reply: None,
@@ -91,6 +94,13 @@ impl Mux {
             match self.socket.recv(&mut buf) {
                 Ok(8) if buf[..8] == signal(CLOSED, id) => return Ok(Link::Closed),
                 Ok(8) if buf[..8] == signal(ALIVE, id) => self.last_reply = Some(now),
+                Ok(12) if buf[..8] == signal(RESIZE, id) => {
+                    let w = u16::from_be_bytes([buf[8], buf[9]]);
+                    let h = u16::from_be_bytes([buf[10], buf[11]]);
+                    if w > 0 && h > 0 {
+                        self.viewport = Some((w.into(), h.into()));
+                    }
+                }
                 Ok(_) => continue,
                 Err(e) if transient(&e) => break,
                 Err(e) => return Err(e),

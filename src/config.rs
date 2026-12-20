@@ -8,6 +8,17 @@ pub const UI_REFRESH: Duration = Duration::from_millis(300);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 pub const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 pub const VIDEO_IDLE: Duration = Duration::from_secs(2);
+pub const RESIZE_DELAY: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+pub const DISPLAY_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(windows)]
+pub const DEFAULT_DISPLAY: (u32, u32) = (1920, 1080);
+#[cfg(windows)]
+pub const MAX_VIRTUAL_DISPLAY: (u32, u32) = (3840, 2160); // long and short sides
+#[cfg(windows)]
+pub const DISPLAY_HOST_GRACE: Duration = Duration::from_secs(8);
+#[cfg(windows)]
+pub const DRIVER_UNPACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const FPS: u32 = 30;
 pub const VIDEO_BITRATE: u64 = 6_000_000;

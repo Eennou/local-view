@@ -19,7 +19,7 @@ fn native_roundtrip() {
     });
     let mut sender = Worker::start(addr, true, |samples| {
         let q = samples.unwrap();
-        Ok(Box::new(move |frame| {
+        Ok(Box::new(move |frame, _, _| {
             frame.width = 1920;
             frame.height = 1080;
             frame.bgra.resize(1920 * 1080 * 4, 160);
