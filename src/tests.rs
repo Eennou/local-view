@@ -15,7 +15,7 @@ fn native_roundtrip() {
     let out = picture.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
-        receive::receive(socket, out, true, &flag, |q| Ok(tx.send(q)?)).map_err(|e| e.to_string())
+        receive::receive(socket, out, &flag, |q| Ok(tx.send(q)?)).map_err(|e| e.to_string())
     });
     let mut sender = Worker::start(addr, true, |samples| {
         let q = samples.unwrap();

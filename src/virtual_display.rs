@@ -11,7 +11,13 @@ use std::{
 use windows::{
     core::{HRESULT, PCWSTR},
     Win32::{
-        Devices::{DeviceAndDriverInstallation::{SetupCopyOEMInfW, SPOST_PATH}, Enumeration::Pnp::*},
+        Devices::{
+            DeviceAndDriverInstallation::{
+                CM_Get_Child, CM_Get_DevNode_Status, CM_Locate_DevNodeW, SetupCopyOEMInfW,
+                SetupGetInfPublishedNameW, CR_SUCCESS, SPOST_PATH,
+            },
+            Enumeration::Pnp::*,
+        },
         System::{SystemInformation::GetSystemDirectoryW, Threading::*},
         UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
     },
@@ -21,6 +27,9 @@ const WAIT_TIMEOUT_CODE: u32 = 258; // WAIT_TIMEOUT
 const CLEANUP_FAILED: i32 = 3;
 static PACKAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/driver.zip"));
 pub(super) fn confirm() -> bool {
+    if installed() {
+        return true;
+    }
     let title = wide("Local View — Virtual Display");
     let message = wide("Start a virtual display?\n\nWindows will ask for administrator permission for this session. The virtual screen disappears when sharing stops. The driver stays installed.");
     unsafe {
@@ -92,16 +101,43 @@ impl Drop for StagingDir {
     }
 }
 
-fn stage(cancelled: &impl Fn() -> bool) -> Result<()> {
-    if cancelled() {
-        return Ok(());
-    }
+fn system_dir() -> Result<PathBuf> {
     let mut system = [0; 512];
     let len = unsafe { GetSystemDirectoryW(&mut system) } as usize;
     if len == 0 || len >= system.len() {
         return Err("Cannot locate System32".into());
     }
-    let system = PathBuf::from(String::from_utf16(&system[..len])?);
+    Ok(PathBuf::from(String::from_utf16(&system[..len])?))
+}
+
+// The temporary SWD disappears between sessions. Check the published
+// package independently of whether a monitor is currently present.
+fn installed() -> bool {
+    let Ok(system) = system_dir() else { return false };
+    let Ok(entries) = fs::read_dir(system.join(r"DriverStore\FileRepository")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        if !entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with("mttvdd.inf_") {
+            return false;
+        }
+        let inf = entry.path().join("MttVDD.inf");
+        let Ok(bytes) = fs::read(&inf) else { return false };
+        if bytes.as_slice() != include_bytes!(concat!(env!("OUT_DIR"), "/driver.inf")) {
+            return false;
+        }
+        let mut published = [0; 512];
+        unsafe {
+            SetupGetInfPublishedNameW(PCWSTR(wide(inf).as_ptr()), &mut published, null_mut()).as_bool()
+        }
+    })
+}
+
+fn stage(cancelled: &impl Fn() -> bool) -> Result<()> {
+    if cancelled() || installed() {
+        return Ok(());
+    }
+    let system = system_dir()?;
     // Create a fresh directory under the protected Windows directory. Never
     // use a caller-supplied path or execute files from the archive.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
@@ -285,6 +321,26 @@ fn adapter() -> Result<Option<DISPLAY_DEVICEW>> {
     Ok(found)
 }
 
+fn display_error(selected: (u32, u32)) -> String {
+    let id = wide(r"SWD\LocalView\LocalViewDisplay");
+    let (mut device, mut status, mut problem, mut child) = (0, 0, 0, 0);
+    unsafe {
+        if CM_Locate_DevNodeW(&mut device, id.as_ptr(), 0) != CR_SUCCESS {
+            return "Windows did not enumerate the virtual display adapter".into();
+        }
+        if CM_Get_DevNode_Status(&mut status, &mut problem, device, 0) == CR_SUCCESS && problem != 0 {
+            return format!("Virtual display adapter failed (Windows code {problem})");
+        }
+        if CM_Get_Child(&mut child, device, 0) != CR_SUCCESS {
+            return "Virtual display driver started but reported no monitor".into();
+        }
+    }
+    if selected == (0, 0) {
+        return "Windows did not assign a display to the virtual monitor".into();
+    }
+    format!("Virtual monitor did not switch to {} × {}", selected.0, selected.1)
+}
+
 fn monitor_info(id: isize) -> Option<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -419,7 +475,7 @@ pub(super) fn capture(samples: Option<Samples>) -> Result<Capture> {
                 }
             }
             if retry.elapsed() >= config::DISPLAY_TIMEOUT {
-                return Err("Virtual display did not become available".into());
+                return Err(display_error(selected).into());
             }
             thread::sleep(Duration::from_millis(100));
         }

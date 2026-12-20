@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "src/config.rs"]
+mod config;
+
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
         println!("cargo:rerun-if-changed=src/pipewire.c");
@@ -47,26 +51,34 @@ fn main() {
 }
 
 fn driver() {
-    let (arch, digest) = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
-        "x86_64" => ("x64", "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"),
-        "aarch64" => ("ARM64", "7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274"),
+    println!("cargo:rerun-if-changed=src/config.rs");
+    let (url, digest) = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "x86_64" => config::VDD_X64,
+        "aarch64" => config::VDD_ARM64,
         _ => return,
     };
-    let url = format!("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-{arch}.Driver.Only.zip");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let status = std::process::Command::new("powershell.exe")
         .current_dir(out)
+        .env_remove("PSModulePath")
         .env("VDD_URL", url)
         .env("VDD_HASH", digest)
         .args(["-NoProfile", "-NonInteractive", "-Command", r#"
             $ErrorActionPreference = 'Stop'
             $ProgressPreference = 'SilentlyContinue'
-            if ((Test-Path driver.zip) -and (Get-FileHash driver.zip -Algorithm SHA256).Hash -eq $env:VDD_HASH) { exit 0 }
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -UseBasicParsing -Uri $env:VDD_URL -OutFile driver.part
-            if ((Get-FileHash driver.part -Algorithm SHA256).Hash -ne $env:VDD_HASH) { throw 'Virtual Display Driver SHA-256 mismatch' }
-            Move-Item -Force driver.part driver.zip
+            if (!(Test-Path driver.zip) -or (Get-FileHash driver.zip -Algorithm SHA256).Hash -ne $env:VDD_HASH) {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                Invoke-WebRequest -UseBasicParsing -Uri $env:VDD_URL -OutFile driver.part
+                if ((Get-FileHash driver.part -Algorithm SHA256).Hash -ne $env:VDD_HASH) { throw 'Virtual Display Driver SHA-256 mismatch' }
+                Move-Item -Force driver.part driver.zip
+            }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path driver.zip).Path)
+            try {
+                $inf = $zip.Entries | Where-Object Name -eq 'MttVDD.inf'
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($inf, (Join-Path $PWD 'driver.inf'), $true)
+            } finally { $zip.Dispose() }
         "#])
         .status().expect("Windows PowerShell is required to fetch Virtual Display Driver");
-    assert!(status.success(), "Failed to fetch Virtual Display Driver 26.12.3");
+    assert!(status.success(), "Failed to fetch Virtual Display Driver from {url}");
 }
