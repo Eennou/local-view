@@ -26,16 +26,27 @@ fn name(value: &str) -> String {
         .take(32)
         .collect()
 }
+pub fn receiver_name() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+            .unwrap_or_default();
+        let label = name(&host);
+        if label.is_empty() {
+            "Receiver".to_owned()
+        } else {
+            label
+        }
+    })
+}
 pub struct Responder {
     socket: UdpSocket,
     response: Vec<u8>,
 }
 impl Responder {
     pub fn new() -> io::Result<Self> {
-        let host = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-            .unwrap_or_default();
-        Self::bind(PORT, &host)
+        Self::bind(PORT, receiver_name())
     }
     fn bind(port: u16, host: &str) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;

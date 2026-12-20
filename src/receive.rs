@@ -2,7 +2,67 @@ use super::*;
 use gpu_video::{EncodedInputChunk, OutputFrame, RawFrameData};
 use std::net::UdpSocket;
 
-pub type Picture = Arc<Mutex<Option<Frame>>>;
+use fast_image_resize::{
+    images::{Image, ImageRef},
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+};
+
+const IDLE: Duration = Duration::from_secs(2);
+pub const WAITING: &str = "Waiting for sender";
+pub type Picture = Arc<Mutex<Playback>>;
+#[derive(Default)]
+pub struct Playback {
+    bounds: (u32, u32),
+    pub(super) pending: Option<Frame>,
+    last_frame: Option<Instant>,
+}
+pub enum Update {
+    Video(Frame),
+    Waiting,
+    Unchanged,
+}
+impl Playback {
+    pub fn poll(&mut self, w: i32, h: i32) -> Update {
+        if w > 0 && h > 0 {
+            self.bounds = (w as u32, h as u32);
+        }
+        if self.last_frame.is_some_and(|last| last.elapsed() >= IDLE) {
+            self.last_frame = None;
+            self.pending = None;
+            return Update::Waiting;
+        }
+        self.pending.take().map_or(Update::Unchanged, Update::Video)
+    }
+    fn publish(&mut self, frame: Frame) {
+        self.pending = Some(frame);
+        self.last_frame = Some(Instant::now());
+    }
+}
+
+// Filter at physical pixel resolution outside the UI thread and the picture lock.
+fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
+    if w == 0 || h == 0 || (w >= frame.width && h >= frame.height) {
+        return frame;
+    }
+    let scale = (w as f64 / frame.width as f64).min(h as f64 / frame.height as f64);
+    let width = ((frame.width as f64 * scale).round() as u32).max(1);
+    let height = ((frame.height as f64 * scale).round() as u32).max(1);
+    let Ok(input) = ImageRef::new(frame.width, frame.height, &frame.bgra, PixelType::U8x4) else {
+        return frame;
+    };
+    let mut output = Image::new(width, height, PixelType::U8x4);
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(false);
+    if resizer.resize(&input, &mut output, &options).is_err() {
+        return frame;
+    }
+    Frame {
+        width,
+        height,
+        bgra: output.into_vec(),
+    }
+}
 
 pub fn listen(picture: Picture, sound: bool) -> Result<Worker> {
     let socket = UdpSocket::bind("0.0.0.0:5004")?;
@@ -33,6 +93,7 @@ pub(super) fn receive<P>(
         supports_encoding: false,
     })?;
     let device = adapter.create_device(&VideoDeviceDescriptor::default())?;
+    let mut resizer = Resizer::new();
     let mut decoder = device.create_bytes_decoder_h264(
         DecoderParameters::default(),
         move |out: OutputFrame<RawFrameData>| {
@@ -65,11 +126,17 @@ pub(super) fn receive<P>(
             )
             .is_ok()
             {
-                *picture.lock().unwrap() = Some(Frame {
-                    width,
-                    height,
-                    bgra,
-                });
+                let bounds = picture.lock().unwrap().bounds;
+                let frame = shrink(
+                    &mut resizer,
+                    Frame {
+                        width,
+                        height,
+                        bgra,
+                    },
+                    bounds,
+                );
+                picture.lock().unwrap().publish(frame);
             }
         },
     )?;
@@ -92,8 +159,17 @@ pub(super) fn receive<P>(
         None
     };
     while !stop.load(Ordering::Acquire) {
+        if source.is_some() && last.elapsed() >= IDLE {
+            source = None;
+            seq = None;
+            video.clear();
+            audio_pes.clear();
+            synced = false;
+            samples.lock().unwrap().clear();
+            playback = None;
+        }
         if let Some(server) = &discovery {
-            server.poll(source.is_none() || last.elapsed() >= Duration::from_secs(2));
+            server.poll(source.is_none());
         }
         let (n, from) = match socket.recv_from(&mut packet) {
             Ok(v) => v,
@@ -119,7 +195,7 @@ pub(super) fn receive<P>(
         }
         let id = (from, [packet[8], packet[9], packet[10], packet[11]]);
         if source != Some(id) {
-            if source.is_some() && last.elapsed() < Duration::from_secs(2) {
+            if source.is_some() {
                 continue;
             }
             source = Some(id);
@@ -226,4 +302,27 @@ fn opus_data(pes: &[u8]) -> Option<&[u8]> {
         }
     }
     bytes.get(..len)
+}
+#[test]
+fn resize_and_reconnect() {
+    let mut p = Playback::default();
+    assert!(matches!(p.poll(80, 60), Update::Unchanged));
+    // Fine stripes must average to grey rather than aliasing to black or white.
+    let bgra = (0..320 * 180)
+        .flat_map(|x| [if x % 2 == 0 { 0 } else { 255 }; 4])
+        .collect();
+    let frame = Frame {
+        width: 320,
+        height: 180,
+        bgra,
+    };
+    let small = shrink(&mut Resizer::new(), frame, p.bounds);
+    assert_eq!((small.width, small.height), (80, 45));
+    assert!(small.bgra[(22 * 80 + 40) * 4].abs_diff(128) < 5);
+    p.publish(small);
+    p.last_frame = Some(Instant::now() - IDLE);
+    assert!(matches!(p.poll(80, 60), Update::Waiting));
+    assert!(matches!(p.poll(80, 60), Update::Unchanged));
+    p.publish(Frame::default());
+    assert!(matches!(p.poll(80, 60), Update::Video(_)));
 }

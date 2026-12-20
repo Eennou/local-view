@@ -122,15 +122,24 @@ impl Stream {
             if !win.is_visible() {
                 return Some("Stopped".into());
             }
-            if let Some(f) = frames.lock().unwrap().take() {
-                let tex = gtk::gdk::MemoryTexture::new(
-                    f.width as i32,
-                    f.height as i32,
-                    gtk::gdk::MemoryFormat::B8g8r8a8,
-                    &glib::Bytes::from_owned(f.bgra),
-                    f.width as usize * 4,
-                );
-                pic.set_paintable(Some(&tex));
+            let scale = pic.scale_factor();
+            let update = frames
+                .lock()
+                .unwrap()
+                .poll(pic.width() * scale, pic.height() * scale);
+            match update {
+                receive::Update::Unchanged => {}
+                receive::Update::Waiting => pic.set_paintable(None::<&gtk::gdk::MemoryTexture>),
+                receive::Update::Video(f) => {
+                    let tex = gtk::gdk::MemoryTexture::new(
+                        f.width as i32,
+                        f.height as i32,
+                        gtk::gdk::MemoryFormat::B8g8r8a8,
+                        &glib::Bytes::from_owned(f.bgra),
+                        f.width as usize * 4,
+                    );
+                    pic.set_paintable(Some(&tex));
+                }
             }
         }
         self.worker.ended()
@@ -145,11 +154,24 @@ fn toggle_fullscreen(win: &gtk::Window) {
 }
 
 fn viewer_window(pic: &gtk::Picture) -> gtk::Window {
+    let stage = gtk::Overlay::new();
+    stage.add_css_class("lv-video");
+    stage.set_child(Some(pic));
+    let waiting = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    waiting.set_valign(gtk::Align::Center);
+    waiting.set_halign(gtk::Align::Center);
+    waiting.set_can_target(false);
+    waiting.append(&gtk::Label::new(Some(receive::WAITING)));
+    let name = gtk::Label::new(Some(discovery::receiver_name()));
+    name.add_css_class("lv-host");
+    waiting.append(&name);
+    stage.add_overlay(&waiting);
+    pic.connect_paintable_notify(move |p| waiting.set_visible(p.paintable().is_none()));
     let win = gtk::Window::builder()
         .title("Local View • Receive")
         .default_width(960)
         .default_height(540)
-        .child(pic)
+        .child(&stage)
         .build();
     let header = gtk::HeaderBar::new();
     let expand = gtk::Button::builder()
@@ -306,6 +328,25 @@ fn show_devices(
 pub fn run() -> Result<()> {
     gtk::init()?;
     let adwaita = init_adwaita();
+    let css = gtk::CssProvider::new();
+    css.load_from_data(
+        "
+        .lv-video { background-color: black; color: #aaa; font-size: 16px; }
+        .lv-video .lv-host { color: #ddd; font-weight: bold; font-size: 18px; }
+        .lv-share > button { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+        .lv-share > menubutton, .lv-share > menubutton > button {
+            border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: 0;
+        }
+        .lv-share > menubutton > button { border-left: 1px solid alpha(currentColor,0.28); }
+    ",
+    );
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
     let app = gtk::Application::builder()
         .application_id("io.localview.App")
         .build();
@@ -317,9 +358,24 @@ pub fn run() -> Result<()> {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("Local View")
-            .default_width(390)
+            .default_width(434)
+            .default_height(472)
             .build();
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let header = gtk::HeaderBar::new();
+        let titles = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let title = gtk::Label::new(Some("Local View"));
+        title.add_css_class("title");
+        let status = gtk::Label::builder()
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(36)
+            .build();
+        status.add_css_class("subtitle");
+        status.add_css_class("dim-label");
+        titles.append(&title);
+        titles.append(&status);
+        header.set_title_widget(Some(&titles));
+        window.set_titlebar(Some(&header));
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 16);
         for set in [
             gtk::Box::set_margin_top,
             gtk::Box::set_margin_bottom,
@@ -349,7 +405,8 @@ pub fn run() -> Result<()> {
         heading.add_css_class("heading");
         picker_box.append(&heading);
         let scroll = gtk::ScrolledWindow::builder()
-            .min_content_height(180)
+            .min_content_height(120)
+            .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .has_frame(true)
             .child(&list)
@@ -363,12 +420,16 @@ pub fn run() -> Result<()> {
             .max_width_chars(40)
             .build();
         hint.add_css_class("dim-label");
-        panel.append(&hint);
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        footer.set_valign(gtk::Align::End);
+        panel.append(&footer);
+        footer.append(&hint);
         let sound = gtk::CheckButton::with_label("Play audio");
         sound.set_active(true);
-        panel.append(&sound);
+        footer.append(&sound);
         let split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         split.add_css_class("linked");
+        split.add_css_class("lv-share");
         let share = gtk::Button::with_label("Share Screen");
         share.set_hexpand(true);
         share.add_css_class("suggested-action");
@@ -383,17 +444,15 @@ pub fn run() -> Result<()> {
         menu.add_css_class("suggested-action");
         split.append(&share);
         split.append(&menu);
-        panel.append(&split);
+        footer.append(&split);
         let button = gtk::Button::with_label("Start Receiving");
-        panel.append(&button);
+        footer.append(&button);
         let controls = split.downgrade();
         list.connect_row_selected(move |_, row| {
             if let Some(b) = controls.upgrade() {
                 b.set_sensitive(row.is_some());
             }
         });
-        let status = gtk::Label::builder().wrap(true).max_width_chars(40).build();
-        panel.append(&status);
         window.set_child(Some(&panel));
         let state = Rc::new(RefCell::new(None::<Stream>));
         let rx = receive.downgrade();
@@ -414,6 +473,7 @@ pub fn run() -> Result<()> {
                     b.set_sensitive(!active);
                 }
                 picker_box.set_visible(!mode.is_active());
+                footer.set_vexpand(mode.is_active());
                 picker_box.set_sensitive(!active);
                 hint.set_text(discovery::hint(mode.is_active()));
                 sound.set_visible(mode.is_active());
@@ -428,6 +488,8 @@ pub fn run() -> Result<()> {
                     b.set_label(if active { "Stop" } else { "Start Receiving" });
                 }
                 status.set_text(msg);
+                status.set_tooltip_text(Some(msg));
+                status.set_visible(!msg.is_empty());
             }
         };
         update(false, "");

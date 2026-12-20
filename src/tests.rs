@@ -123,7 +123,10 @@ fn native_roundtrip() {
         }))
     });
     let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline && !reader.is_finished() && picture.lock().unwrap().is_none() {
+    while Instant::now() < deadline
+        && !reader.is_finished()
+        && picture.lock().unwrap().pending.is_none()
+    {
         if let Some(msg) = sender.ended() {
             panic!("{msg}")
         }
@@ -131,7 +134,12 @@ fn native_roundtrip() {
     }
     stop.store(true, Ordering::Release);
     reader.join().unwrap().unwrap();
-    let frame = picture.lock().unwrap().take().expect("No decoded picture");
+    let frame = picture
+        .lock()
+        .unwrap()
+        .pending
+        .take()
+        .expect("No decoded picture");
     assert_eq!((frame.width, frame.height), (1920, 1080));
     let q = rx.try_recv().expect("No audio");
     assert!(q.lock().unwrap().iter().any(|v| v.abs() > 0.01));

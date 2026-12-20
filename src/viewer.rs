@@ -16,8 +16,8 @@ thread_local! {
     static LAST: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
-pub unsafe fn display(hwnd: HWND, frame: Frame) {
-    LAST.set(Some(frame));
+pub unsafe fn display(hwnd: HWND, frame: Option<Frame>) {
+    LAST.set(frame);
     InvalidateRect(hwnd, std::ptr::null(), false);
 }
 
@@ -201,6 +201,42 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     SetDCBrushColor(dc, old);
 }
 
+unsafe fn waiting(dc: HDC, r: RECT, dpi: i32) {
+    let mid = r.bottom / 2;
+    let line = 26 * dpi / 96;
+    SetBkMode(dc, TRANSPARENT);
+    for (text, top, size, weight, color) in [
+        (receive::WAITING, mid - line, 16, 400, 0xaaaaaa),
+        (discovery::receiver_name(), mid, 18, 700, 0xdddddd),
+    ] {
+        let mut info = LOGFONTW {
+            lfHeight: -size * dpi / 96,
+            lfWeight: weight,
+            ..Default::default()
+        };
+        for (c, v) in info.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *c = v;
+        }
+        let font = CreateFontIndirectW(&info);
+        let old = SelectObject(dc, font);
+        SetTextColor(dc, color);
+        let mut rect = RECT {
+            left: 0,
+            top,
+            right: r.right,
+            bottom: top + line,
+        };
+        DrawTextW(
+            dc,
+            &text.encode_utf16().collect::<Vec<_>>(),
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
@@ -210,7 +246,10 @@ unsafe fn paint(hwnd: HWND) {
         let Some(frame) = last else { return };
         let (w, h) = (frame.width as i32, frame.height as i32);
         let scale = (r.right as f64 / w as f64).min(r.bottom as f64 / h as f64);
-        let (dw, dh) = ((w as f64 * scale) as i32, (h as f64 * scale) as i32);
+        let (dw, dh) = (
+            (w as f64 * scale).round() as i32,
+            (h as f64 * scale).round() as i32,
+        );
         let (x, y) = ((r.right - dw) / 2, (r.bottom - dh) / 2);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -223,6 +262,10 @@ unsafe fn paint(hwnd: HWND) {
             },
             ..Default::default()
         };
+        if dw != w || dh != h {
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+        }
         StretchDIBits(
             dc,
             x,
@@ -241,6 +284,9 @@ unsafe fn paint(hwnd: HWND) {
         ExcludeClipRect(dc, x, y, x + dw, y + dh);
     });
     FillRect(dc, &r, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    if LAST.with_borrow(Option::is_none) {
+        waiting(dc, r, GetDpiForWindow(hwnd) as i32);
+    }
     EndPaint(hwnd, &ps);
 }
 
