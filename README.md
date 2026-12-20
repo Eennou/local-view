@@ -6,9 +6,11 @@ Share a desktop with one other computer over a trusted IPv4 LAN. Both modes are 
 
 1. On the viewing computer, select **Receive** and **Start Receiving**. The player opens in a separate window. Allow inbound UDP 5004 (media) and UDP 5006 (discovery) from your private network. **Play audio** is on by default.
 2. On the sharing computer, select **Send** and choose a receiver from the scrollable list. **Share Screen** starts a video-only stream. To include system audio, open the arrow next to it and choose **Share Screen with audio**. Both actions are disabled until you select a receiver.
-3. On Wayland, choose a monitor in the system dialog. On Windows the entire virtual desktop, including all monitors, is shared.
+3. On Wayland, choose a monitor in the system dialog. On Windows, choose a monitor above Share Screen before starting. The primary monitor is selected by default.
 4. To enter fullscreen, use the button in the GTK window header or the bottom-right corner of the Windows player. Move the pointer to reveal the Windows button. F11 and a double-click on the video toggle fullscreen on both platforms. Esc exits fullscreen.
 5. Press **Stop** on the sender to end sharing. Closing the player stops reception only. Each use of the main **Share Screen** button starts without audio.
+
+The player shows **Waiting for sender** and the receiver name when idle or after two seconds without a decoded frame. It stays open for the next stream. Smaller windows use CPU-side Lanczos3 filtering at the display's pixel resolution.
 
 While the sender is idle it broadcasts a short Local View query every two seconds. Ready receivers on the same IPv4 broadcast network reply with their computer name. Busy receivers stop replying. A device disappears after seven seconds without a reply. Discovery requires UDP broadcast between the two devices. If the list stays empty, check the firewall and Wi-Fi client isolation.
 

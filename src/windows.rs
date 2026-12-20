@@ -79,15 +79,51 @@ fn loopback(q: Samples) -> Result<cpal::Stream> {
     stream.play()?;
     Ok(stream)
 }
-fn capture(q: Option<Samples>) -> Result<Capture> {
+fn monitors() -> Vec<(isize, String)> {
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<(isize, String)>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
+            let device = String::from_utf16_lossy(&info.szDevice);
+            let number = device
+                .trim_end_matches('\0')
+                .trim_start_matches(r"\\.\DISPLAY");
+            let r = info.monitorInfo.rcMonitor;
+            let primary = info.monitorInfo.dwFlags & 1 != 0;
+            let suffix = if primary { " (Primary)" } else { "" };
+            let label = format!(
+                "Monitor {number} · {} × {}{suffix}",
+                r.right - r.left,
+                r.bottom - r.top
+            );
+            list.insert(if primary { 0 } else { list.len() }, (m.0, label));
+        }
+        BOOL(1)
+    }
+    let mut list = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            None,
+            std::ptr::null(),
+            Some(collect),
+            LPARAM(std::ptr::addr_of_mut!(list) as isize),
+        );
+    }
+    list
+}
+fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
     let sound = q.map(loopback).transpose()?;
     unsafe {
-        let (x, y, w, h) = (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        );
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(HMONITOR(monitor), &mut info).as_bool() {
+            return Err("Monitor disconnected. Reopen Local View.".into());
+        }
+        let r = info.rcMonitor;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
         let screen = GetDC(None);
         let mut desktop = Desktop {
             screen,
@@ -111,6 +147,14 @@ fn capture(q: Option<Samples>) -> Result<Capture> {
         desktop.previous = SelectObject(desktop.dc, desktop.bitmap);
         Ok(Box::new(move |frame| {
             let _keep = (&desktop, &sound);
+            let mut current = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(HMONITOR(monitor), &mut current).as_bool() || current.rcMonitor != r
+            {
+                return Err("Display layout changed. Restart sharing.".into());
+            }
             if !BitBlt(
                 desktop.dc,
                 0,
@@ -118,8 +162,8 @@ fn capture(q: Option<Samples>) -> Result<Capture> {
                 w,
                 h,
                 screen,
-                x,
-                y,
+                r.left,
+                r.top,
                 ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
             )
             .as_bool()
@@ -136,8 +180,8 @@ fn capture(q: Option<Samples>) -> Result<Capture> {
                 if GetIconInfo(handle, &mut icon).as_bool() {
                     DrawIconEx(
                         desktop.dc,
-                        cursor.ptScreenPos.x - x - icon.xHotspot as i32,
-                        cursor.ptScreenPos.y - y - icon.yHotspot as i32,
+                        cursor.ptScreenPos.x - r.left - icon.xHotspot as i32,
+                        cursor.ptScreenPos.y - r.top - icon.yHotspot as i32,
                         handle,
                         0,
                         0,
@@ -217,10 +261,10 @@ struct Active {
     worker: Worker,
     view: Option<View>,
 }
-fn start(target: Option<Ipv4Addr>, audio: bool, theme: ElementTheme) -> Result<Active> {
-    if let Some(ip) = target {
+fn start(target: Option<(Ipv4Addr, isize)>, audio: bool, theme: ElementTheme) -> Result<Active> {
+    if let Some((ip, monitor)) = target {
         return Ok(Active {
-            worker: Worker::start(destination(ip)?, audio, capture),
+            worker: Worker::start(destination(ip)?, audio, move |q| capture(q, monitor)),
             view: None,
         });
     }
@@ -280,8 +324,13 @@ impl Active {
                 if !IsWindow(view.hwnd).as_bool() {
                     return Some("Stopped".into());
                 }
-                if let Some(frame) = view.picture.lock().unwrap().take() {
-                    viewer::display(view.hwnd, frame);
+                let mut rect = RECT::default();
+                GetClientRect(view.hwnd, &mut rect);
+                let update = view.picture.lock().unwrap().poll(rect.right, rect.bottom);
+                match update {
+                    receive::Update::Unchanged => {}
+                    receive::Update::Waiting => viewer::display(view.hwnd, None),
+                    receive::Update::Video(frame) => viewer::display(view.hwnd, Some(frame)),
                 }
             }
         }
@@ -455,7 +504,7 @@ pub fn run() -> Result<()> {
         if hwnd.0 == 0 {
             return Err(windows::core::Error::from_win32().into());
         }
-        size_client(hwnd, style, 434, 472);
+        size_client(hwnd, style, 434, 508);
         let host = DesktopWindowXamlSource::new()?;
         let native: IDesktopWindowXamlSourceNative2 = host.cast()?;
         native.AttachToWindow(hwnd)?;
@@ -465,6 +514,17 @@ pub fn run() -> Result<()> {
             XamlReader::Load(HSTRING::from(include_str!("view.xaml")))?.cast()?;
         let selector: Selector = root.FindName(HSTRING::from("Devices"))?.cast()?;
         let picker_box: UIElement = root.FindName(HSTRING::from("Picker"))?.cast()?;
+        let monitor: Selector = root.FindName(HSTRING::from("Monitor"))?.cast()?;
+        let displays = monitors();
+        let items = monitor.cast::<ItemsControl>()?.Items()?;
+        for (_, label) in &displays {
+            items.Append(windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from(label.as_str()),
+            )?)?;
+        }
+        if !displays.is_empty() {
+            monitor.SetSelectedIndex(0)?;
+        }
         let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
         show_devices(&selector, &empty, vec![])?;
         let audio: ToggleButton = root.FindName(HSTRING::from("Audio"))?.cast()?;
@@ -486,6 +546,7 @@ pub fn run() -> Result<()> {
         let update = {
             let receive = receive.clone();
             let selector = selector.clone();
+            let monitor = monitor.clone();
             let share = share.clone();
             let button = button.clone();
             let status = status.clone();
@@ -494,6 +555,8 @@ pub fn run() -> Result<()> {
             move |active: bool, msg: &str| -> windows::core::Result<()> {
                 let rx = receive.IsChecked()?.Value()?;
                 visible(&picker_box, !rx)?;
+                visible(&monitor, !rx)?;
+                monitor.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&audio, rx)?;
                 visible(&share, !rx && !active)?;
                 visible(&button, rx || active)?;
@@ -539,7 +602,10 @@ pub fn run() -> Result<()> {
                 let Some(ip) = selected_ip(&picker)? else {
                     return refresh(false, "Select a receiver");
                 };
-                Some(ip)
+                let Some((id, _)) = displays.get(monitor.SelectedIndex()? as usize) else {
+                    return refresh(false, "Select a monitor");
+                };
+                Some((ip, *id))
             };
             let sound = if rx {
                 audio.IsChecked()?.Value()?
@@ -554,9 +620,9 @@ pub fn run() -> Result<()> {
                         if rx {
                             "Listening on UDP 5004"
                         } else if include_audio {
-                            "Sharing your desktop with audio"
+                            "Sharing the selected monitor with audio"
                         } else {
-                            "Sharing your desktop"
+                            "Sharing the selected monitor"
                         },
                     )
                 }
