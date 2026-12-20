@@ -1,5 +1,5 @@
-<StackPanel xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" Padding="24" Spacing="12">
-  <StackPanel.Resources>
+<Grid xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" Padding="24" RowSpacing="12">
+  <Grid.Resources>
     <Style x:Key="ModeSegment" TargetType="RadioButton">
       <Setter Property="HorizontalAlignment" Value="Stretch"/>
       <Setter Property="Template">
@@ -27,38 +27,49 @@
                   <VisualState x:Name="Disabled"/>
                 </VisualStateGroup>
               </VisualStateManager.VisualStateGroups>
-              <Border x:Name="Selected" CornerRadius="4" Background="{ThemeResource SystemControlHighlightAccentBrush}" Opacity="0"/>
-              <Border x:Name="Hover" CornerRadius="4" Background="{ThemeResource SystemControlForegroundBaseLowBrush}" Opacity="0"/>
+              <Border x:Name="Selected" Background="{ThemeResource SystemControlHighlightAccentBrush}" Opacity="0"/>
+              <Border x:Name="Hover" Background="{ThemeResource SystemControlForegroundBaseLowBrush}" Opacity="0"/>
               <ContentPresenter x:Name="Caption" Content="{TemplateBinding Content}" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold"/>
             </Grid>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-  </StackPanel.Resources>
-  <Grid Padding="3" CornerRadius="6" Background="{ThemeResource SystemControlBackgroundBaseLowBrush}">
+  </Grid.Resources>
+  <Grid.RowDefinitions>
+    <RowDefinition Height="Auto"/>
+    <RowDefinition Height="*"/>
+    <RowDefinition Height="Auto"/>
+  </Grid.RowDefinitions>
+  <Grid Padding="3" Background="{ThemeResource SystemControlBackgroundBaseLowBrush}">
     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
     <RadioButton Name="Send" Style="{StaticResource ModeSegment}" GroupName="Mode" Content="Send" IsChecked="True"/>
     <RadioButton Name="Receive" Grid.Column="1" Style="{StaticResource ModeSegment}" GroupName="Mode" Content="Receive"/>
   </Grid>
-  <StackPanel Name="Picker" Spacing="8">
+  <Grid Name="Picker" Grid.Row="1" RowSpacing="8">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+    </Grid.RowDefinitions>
     <TextBlock Text="Receivers" FontWeight="SemiBold"/>
-    <Border BorderBrush="{ThemeResource SystemControlForegroundBaseLowBrush}" BorderThickness="1" CornerRadius="4">
-      <Grid Height="180">
+    <Border Grid.Row="1" BorderBrush="{ThemeResource SystemControlForegroundBaseLowBrush}" BorderThickness="1">
+      <Grid>
         <ListView Name="Devices" SelectionMode="Single" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
         <TextBlock Name="Empty" Text="Searching for receivers…" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.7" IsHitTestVisible="False"/>
       </Grid>
     </Border>
+  </Grid>
+  <StackPanel Grid.Row="2" Spacing="0">
+    <TextBlock Name="Hint" TextLineBounds="Tight" Margin="0,4,0,8" TextWrapping="Wrap" Opacity="0.8"/>
+    <CheckBox Name="Audio" Margin="0,8,0,0" Content="Play audio" IsChecked="True" Visibility="Collapsed"/>
+    <TextBlock Name="Status" Margin="0,8,0,0" TextWrapping="Wrap" MaxLines="3" Visibility="Collapsed"/>
+    <SplitButton Name="Share" Margin="0,8,0,0" Content="Share Screen" HorizontalAlignment="Stretch" IsEnabled="False">
+      <SplitButton.Flyout>
+        <MenuFlyout>
+          <MenuFlyoutItem Text="Share Screen with audio"/>
+        </MenuFlyout>
+      </SplitButton.Flyout>
+    </SplitButton>
+    <Button Name="Action" Margin="0,8,0,0" HorizontalAlignment="Stretch" Content="Start Receiving" Visibility="Collapsed"/>
   </StackPanel>
-  <TextBlock Name="Hint" TextWrapping="Wrap" Opacity="0.8"/>
-  <CheckBox Name="Audio" Content="Play audio" IsChecked="True" Visibility="Collapsed"/>
-  <SplitButton Name="Share" Content="Share Screen" HorizontalAlignment="Stretch" IsEnabled="False">
-    <SplitButton.Flyout>
-      <MenuFlyout>
-        <MenuFlyoutItem Text="Share Screen with audio"/>
-      </MenuFlyout>
-    </SplitButton.Flyout>
-  </SplitButton>
-  <Button Name="Action" HorizontalAlignment="Stretch" Content="Start Receiving" Visibility="Collapsed"/>
-  <TextBlock Name="Status" TextWrapping="Wrap" MaxLines="3"/>
-</StackPanel>
+</Grid>
