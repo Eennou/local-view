@@ -1,0 +1,6 @@
+[env]
+# Only MinGW builds need this. MSYS Makefiles require a Unix sh on PATH.
+CMAKE_GENERATOR_x86_64_pc_windows_gnu = "MinGW Makefiles"
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_gnu = { value = ".cargo/mingw.cmake", relative = true }
+CC_x86_64_pc_windows_gnu = "gcc"
+CXX_x86_64_pc_windows_gnu = "g++"
