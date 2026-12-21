@@ -114,7 +114,8 @@ fn run(
             max_bitrate: config::MAX_BITRATE,
             virtual_buffer_size: config::VIDEO_BUFFER,
         })?;
-    output.idr_period = config::FPS.try_into().ok();
+    // Loss feedback handles normal recovery. Keep a periodic fallback.
+    output.idr_period = (5 * config::FPS).try_into().ok();
     let mut mux = rtp::Mux::new(addr, samples.is_some())?;
     let mut opus = if samples.is_some() {
         Some(opus::Encoder::new(
@@ -136,6 +137,7 @@ fn run(
     let mut connected_once = false;
     let mut reconnecting = false;
     let mut keyframe = false;
+    let mut last_keyframe: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
         match mux.link(Instant::now())? {
             rtp::Link::Closed => return Ok(()),
@@ -173,7 +175,11 @@ fn run(
             || frame.width == 0
             || start.elapsed().as_micros() * 9 / 100 >= next as u128
         {
-            capture(&mut frame, Some(mux.viewport.unwrap_or(config::DEFAULT_DISPLAY)), stop)?;
+            capture(
+                &mut frame,
+                Some(mux.viewport.unwrap_or(config::DEFAULT_DISPLAY)),
+                stop,
+            )?;
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -217,6 +223,9 @@ fn run(
         }
         let now = (start.elapsed().as_micros() * 9 / 100) as u64;
         if now >= next {
+            if mux.refresh && last_keyframe.is_none_or(|t| t.elapsed() >= rtp::REFRESH_INTERVAL) {
+                keyframe = true;
+            }
             let (y, uv) = nv12.split_at_mut(width as usize * height as usize);
             let mut img = yuv::YuvBiPlanarImageMut {
                 y_plane: yuv::BufferStoreMut::Borrowed(y),
@@ -245,7 +254,11 @@ fn run(
                 },
                 keyframe,
             )?;
-            keyframe = false;
+            if keyframe {
+                last_keyframe = Some(Instant::now());
+                mux.refresh = false;
+                keyframe = false;
+            }
             next = (now / config::VIDEO_TICKS + 1) * config::VIDEO_TICKS;
         }
         for chunk in rx.try_iter() {

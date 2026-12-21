@@ -4,6 +4,16 @@ use std::net::UdpSocket;
 #[test]
 #[ignore = "Vulkan Video H.264 encode and decode"]
 fn native_roundtrip() {
+    roundtrip(false);
+}
+
+#[test]
+#[ignore = "Vulkan Video H.264 encode and decode"]
+fn detailed_desktop_roundtrip() {
+    roundtrip(true);
+}
+
+fn roundtrip(detailed: bool) {
     let picture = receive::Picture::default();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
@@ -12,17 +22,65 @@ fn native_roundtrip() {
         .unwrap();
     let flag = Arc::new(AtomicBool::new(false));
     let stop = flag.clone();
+    let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, proxy.local_addr().unwrap().port());
+    let running = stop.clone();
+    let relay = detailed.then(move || {
+        thread::spawn(move || {
+            proxy
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut packet = [0; 1500];
+            let mut sender = None;
+            let mut dropped = false;
+            let mut requested = false;
+            while !running.load(Ordering::Acquire) {
+                let Ok((n, from)) = proxy.recv_from(&mut packet) else {
+                    continue;
+                };
+                if from == addr.into() {
+                    requested |= packet[..n].starts_with(rtp::REFRESH);
+                    proxy.send_to(&packet[..n], sender.unwrap()).unwrap();
+                } else {
+                    sender = Some(from);
+                    // Lose a fragment of the first IDR, before the decoder can sync.
+                    if n == 1328 && !dropped {
+                        dropped = true;
+                        continue;
+                    }
+                    proxy.send_to(&packet[..n], addr).unwrap();
+                }
+            }
+            assert!(dropped && requested);
+        })
+    });
+    let addr = if detailed { relay_addr } else { addr };
     let out = picture.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
         receive::receive(socket, out, &flag, |q| Ok(tx.send(q)?)).map_err(|e| e.to_string())
     });
-    let mut sender = Worker::start(addr, true, |samples| {
+    let mut sender = Worker::start(addr, true, move |samples| {
         let q = samples.unwrap();
         Ok(Box::new(move |frame, _, _| {
             frame.width = 1920;
             frame.height = 1080;
-            frame.bgra.resize(1920 * 1080 * 4, 160);
+            if frame.bgra.is_empty() {
+                frame.bgra.resize(1920 * 1080 * 4, 160);
+                if detailed {
+                    // Fixed rows of high-contrast, text-sized strokes.
+                    let mut seed = 42u32;
+                    for y in 40..1040 {
+                        for x in 40..1880 {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            if y % 18 < 11 && x % 9 < 6 && seed >> 30 == 0 {
+                                let i = (y * 1920 + x) * 4;
+                                frame.bgra[i..i + 3].fill(20);
+                            }
+                        }
+                    }
+                }
+            }
             let mut pcm = q.lock().unwrap();
             while pcm.len() < 6000 {
                 let a = (pcm.len() as f32 * 0.03).sin() * 0.1;
@@ -31,7 +89,8 @@ fn native_roundtrip() {
             Ok(())
         }))
     });
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(6);
     while Instant::now() < deadline
         && !reader.is_finished()
         && picture.lock().unwrap().pending.is_none()
@@ -41,7 +100,25 @@ fn native_roundtrip() {
         }
         thread::sleep(Duration::from_millis(30));
     }
+    let mut delivered = 0;
+    let first_frame = started.elapsed();
+    let mut latest = None;
+    if detailed {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if let Some(frame) = picture.lock().unwrap().pending.take() {
+                latest = Some(frame);
+                delivered += 1;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("Received {delivered} desktop frames in 3s");
+    }
     stop.store(true, Ordering::Release);
+    if let Some(relay) = relay {
+        relay.join().unwrap();
+        sender.stop.store(true, Ordering::Release);
+    }
     reader.join().unwrap().unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while !sender.worker.as_ref().unwrap().is_finished() && Instant::now() < deadline {
@@ -53,9 +130,17 @@ fn native_roundtrip() {
         .unwrap()
         .pending
         .take()
+        .or(latest)
         .expect("No decoded picture");
     assert_eq!((frame.width, frame.height), (1920, 1080));
     let q = rx.try_recv().expect("No audio");
     assert!(q.lock().unwrap().iter().any(|v| v.abs() > 0.01));
     assert!(frame.bgra[0].abs_diff(160) < 10);
+    if detailed {
+        assert!(
+            first_frame < Duration::from_secs(3),
+            "Recovery took {first_frame:?}"
+        );
+        assert!(delivered >= 45);
+    }
 }
