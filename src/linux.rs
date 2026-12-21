@@ -1,11 +1,6 @@
 use super::*;
-use ashpd::{
-    desktop::{
-        screencast::{CursorMode, Screencast, SourceType},
-        PersistMode, Session,
-    },
-    WindowIdentifier,
-};
+#[path = "portal.rs"]
+mod portal;
 use gtk::{glib, prelude::*};
 use std::{cell::RefCell, ffi::c_void, os::fd::IntoRawFd, rc::Rc};
 mod pw {
@@ -120,14 +115,12 @@ pub fn play(q: Samples) -> Result<Worker> {
 }
 struct Stream {
     worker: Worker,
-    session: Option<Session<'static, Screencast<'static>>>,
+    session: Option<portal::Session>,
     viewer: Option<(gtk::Window, gtk::Picture, receive::Picture)>,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        if let Some(session) = &self.session {
-            let _ = async_std::task::block_on(session.close());
-        }
+        self.session.take();
         if let Some((win, _, _)) = &self.viewer {
             win.close();
         }
@@ -260,40 +253,7 @@ async fn start(addr: Option<SocketAddrV4>, audio: bool, virtual_display: bool) -
             viewer: Some((win, pic, frames)),
         });
     };
-    let portal = Screencast::new().await?;
-    let kind = if virtual_display {
-        if !portal.available_source_types().await?.contains(SourceType::Virtual) {
-            return Err("This desktop portal does not support virtual displays".into());
-        }
-        SourceType::Virtual
-    } else {
-        SourceType::Monitor
-    };
-    let session = portal.create_session().await?;
-    let open = async {
-        portal
-            .select_sources(&session, CursorMode::Embedded, kind.into(), false, None, PersistMode::DoNot)
-            .await?
-            .response()?;
-        let response = portal
-            .start(&session, &WindowIdentifier::default())
-            .await?
-            .response()?;
-        let stream = response.streams().first().ok_or("No monitor selected")?;
-        if virtual_display && stream.source_type().is_some_and(|ty| ty != kind) {
-            return Err("The portal did not create a virtual display".into());
-        }
-        let node = stream.pipe_wire_node_id();
-        let remote = portal.open_pipe_wire_remote(&session).await?;
-        Ok::<_, Box<dyn std::error::Error>>((node, remote))
-    }.await;
-    let (node, remote) = match open {
-        Ok(pair) => pair,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(e);
-        }
-    };
+    let (session, node, remote) = portal::open(virtual_display).await?;
     let worker = Worker::start(addr, audio, move |samples| {
         let mut remote = Some(remote);
         let mut video: Option<pw::Source<Frame>> = None;

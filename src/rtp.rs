@@ -1,12 +1,14 @@
 //! One MPEG-TS program in RTP (static payload 33). All times use 90 kHz.
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{FEEDBACK_TIMEOUT, HEARTBEAT_INTERVAL};
 pub const PING: &[u8; 4] = b"LV2?";
 pub const ALIVE: &[u8; 4] = b"LV2+";
 pub const CLOSED: &[u8; 4] = b"LV2-";
 pub const RESIZE: &[u8; 4] = b"LV2R";
+pub const REFRESH: &[u8; 4] = b"LV2I";
+pub const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 
 pub fn signal(kind: &[u8; 4], id: [u8; 4]) -> [u8; 8] {
     let mut bytes = [0; 8];
@@ -40,6 +42,7 @@ use std::net::{SocketAddrV4, UdpSocket};
 
 pub struct Mux {
     pub viewport: Option<(u32, u32)>,
+    pub refresh: bool,
     socket: UdpSocket,
     seq: u16,
     next_ping: Instant,
@@ -75,6 +78,7 @@ impl Mux {
         let id = ssrc.hash_one(addr);
         Ok(Self {
             viewport: None,
+            refresh: false,
             socket,
             next_ping: Instant::now(),
             last_reply: None,
@@ -94,6 +98,7 @@ impl Mux {
             match self.socket.recv(&mut buf) {
                 Ok(8) if buf[..8] == signal(CLOSED, id) => return Ok(Link::Closed),
                 Ok(8) if buf[..8] == signal(ALIVE, id) => self.last_reply = Some(now),
+                Ok(8) if buf[..8] == signal(REFRESH, id) => self.refresh = true,
                 Ok(12) if buf[..8] == signal(RESIZE, id) => {
                     let w = u16::from_be_bytes([buf[8], buf[9]]);
                     let h = u16::from_be_bytes([buf[10], buf[11]]);
@@ -148,6 +153,10 @@ impl Mux {
         let mut batch = [0xff; 188 * 7];
         let mut used = 0;
         let mut first = true;
+        // A detailed desktop can fill the encoder's entire rate-control buffer
+        // in one IDR. Spread large frames across several small UDP bursts.
+        let burst = data.len().div_ceil(184 * 7 * 30).max(12);
+        let mut packets = 0;
         while !data.is_empty() {
             let b = &mut batch[used..used + 188];
             b.fill(0xff);
@@ -175,7 +184,12 @@ impl Mux {
             first = false;
             used += 188;
             if used == batch.len() || data.is_empty() {
+                if packets == burst {
+                    std::thread::sleep(Duration::from_millis(2));
+                    packets = 0;
+                }
                 self.send(&batch[..used])?;
+                packets += 1;
                 used = 0
             }
         }

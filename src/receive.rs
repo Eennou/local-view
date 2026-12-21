@@ -68,6 +68,44 @@ fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
     }
 }
 
+#[derive(Default)]
+struct Continuity {
+    next: Option<u16>,
+    last_request: Option<Instant>,
+}
+
+impl Continuity {
+    fn gap(&mut self, number: u16) -> bool {
+        self.next
+            .replace(number.wrapping_add(1))
+            .is_some_and(|n| n != number)
+    }
+
+    fn request(&mut self, now: Instant) -> bool {
+        if self
+            .last_request
+            .is_some_and(|t| now.duration_since(t) < rtp::REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        self.last_request = Some(now);
+        true
+    }
+}
+
+#[test]
+fn loss_feedback_is_rate_limited() {
+    let mut stream = Continuity::default();
+    assert!(!stream.gap(u16::MAX));
+    assert!(!stream.gap(0));
+    assert!(stream.gap(2));
+    let now = Instant::now();
+    assert!(stream.request(now));
+    assert!(stream.gap(4));
+    assert!(!stream.request(now + rtp::REFRESH_INTERVAL / 2));
+    assert!(stream.request(now + rtp::REFRESH_INTERVAL));
+}
+
 pub fn listen(picture: Picture) -> Result<Worker> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, config::STREAM_PORT))?;
     // Keep IDR bursts queued while the driver submits the preceding frame.
@@ -152,7 +190,7 @@ pub(super) fn receive<P>(
     let mut source = None;
     let mut last_peer = None;
     let mut last = Instant::now();
-    let mut seq = None;
+    let mut continuity = Continuity::default();
     let mut video = Vec::new();
     let mut audio_pes = Vec::new();
     let mut synced = false;
@@ -169,7 +207,7 @@ pub(super) fn receive<P>(
     while !stop.load(Ordering::Acquire) {
         if source.is_some() && last.elapsed() >= IDLE {
             source = None;
-            seq = None;
+            continuity = Continuity::default();
             video.clear();
             audio_pes.clear();
             synced = false;
@@ -206,7 +244,8 @@ pub(super) fn receive<P>(
                     let p = viewport.lock().unwrap();
                     (p.bounds, p.resized)
                 };
-                if bounds != (0, 0) && !changed.is_some_and(|t| t.elapsed() < config::RESIZE_DELAY) {
+                if bounds != (0, 0) && !changed.is_some_and(|t| t.elapsed() < config::RESIZE_DELAY)
+                {
                     let mut msg = [0; 12];
                     msg[..8].copy_from_slice(&rtp::signal(rtp::RESIZE, id));
                     msg[8..10].copy_from_slice(&(bounds.0.min(65535) as u16).to_be_bytes());
@@ -227,16 +266,17 @@ pub(super) fn receive<P>(
             }
             source = Some(id);
             last_peer = Some(id);
-            seq = None;
         }
         last = Instant::now();
         let number = u16::from_be_bytes([packet[2], packet[3]]);
-        if seq != Some(number) {
+        if continuity.gap(number) {
             video.clear();
             audio_pes.clear();
             synced = false;
+            if continuity.request(last) {
+                let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);
+            }
         }
-        seq = Some(number.wrapping_add(1));
         for ts in packet[12..n].chunks_exact(188) {
             if ts[0] != 0x47 || ts[1] & 128 != 0 || ts[3] & 16 == 0 {
                 continue;
@@ -255,9 +295,10 @@ pub(super) fn receive<P>(
             // Local View uses fixed PIDs and one PES per encoded access unit.
             if pid == 0x101 {
                 if start {
-                    if video
-                        .windows(4)
-                        .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == 7)
+                    if !synced
+                        && video
+                            .windows(4)
+                            .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == 7)
                     {
                         synced = true;
                     }
@@ -266,6 +307,9 @@ pub(super) fn receive<P>(
                             data: &video,
                             pts: None,
                         })?;
+                    } else if !synced && !video.is_empty() && continuity.request(last) {
+                        // Retry lost feedback, including when we joined mid-GOP.
+                        let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);
                     }
                     video.clear();
                     if let Some(payload) = payload(data, 0xe0) {
