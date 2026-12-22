@@ -120,6 +120,7 @@ fn roundtrip(detailed: bool, codec: video::Codec) {
         }
         eprintln!("Received {delivered} desktop frames in 3s");
     }
+    let q = rx.recv_timeout(Duration::from_secs(2)).expect("No audio");
     stop.store(true, Ordering::Release);
     if let Some(relay) = relay {
         relay.join().unwrap();
@@ -139,7 +140,6 @@ fn roundtrip(detailed: bool, codec: video::Codec) {
         .or(latest)
         .expect("No decoded picture");
     assert_eq!((frame.width, frame.height), (1920, 1080));
-    let q = rx.try_recv().expect("No audio");
     assert!(q.lock().unwrap().iter().any(|v| v.abs() > 0.01));
     assert!(frame.bgra[0].abs_diff(160) < 10);
     if detailed {

@@ -1,12 +1,34 @@
 use super::*;
 use video::{Codec, Codecs, Format};
 use wire::{Link, State};
+#[path = "send/audio.rs"]
+mod audio;
 
 struct Stream {
     format: Format,
     sender: video::Sender,
     last_key: Option<Instant>,
     streaming: bool,
+    audio: Option<audio::Sender>,
+    bitrate: u32,
+    last_rate_change: Instant,
+}
+
+fn next_bitrate(current: u32, loss: bool) -> u32 {
+    if loss {
+        (current * 3 / 4).max(1_500_000)
+    } else {
+        (current + 250_000).min(config::VIDEO_BITRATE as u32)
+    }
+}
+
+#[test]
+fn bitrate_reacts_to_loss_and_recovers_with_limits() {
+    let high = config::VIDEO_BITRATE as u32;
+    assert_eq!(next_bitrate(high, true), 4_500_000);
+    assert_eq!(next_bitrate(1_500_000, true), 1_500_000);
+    assert_eq!(next_bitrate(high, false), high);
+    assert_eq!(next_bitrate(4_500_000, false), 4_750_000);
 }
 
 fn open(
@@ -25,6 +47,9 @@ fn open(
                     sender,
                     last_key: None,
                     streaming: false,
+                    audio: None,
+                    bitrate: config::VIDEO_BITRATE as u32,
+                    last_rate_change: Instant::now(),
                 })
             }
             Err(err) => {
@@ -62,15 +87,6 @@ pub(super) fn run(
     allowed: Codecs,
 ) -> Result<()> {
     let mut link = Link::new(addr)?;
-    let mut opus = if samples.is_some() {
-        Some(opus::Encoder::new(
-            config::AUDIO_RATE,
-            opus::Channels::Stereo,
-            opus::Application::Audio,
-        )?)
-    } else {
-        None
-    };
     let mut stream: Option<Stream> = None;
     let mut remaining = allowed;
     let mut failures = Vec::new();
@@ -78,7 +94,6 @@ pub(super) fn run(
     let mut nv12 = Vec::new();
     let mut start = Instant::now();
     let mut next = 0;
-    let mut audio_time = 0;
     while !stop.load(Ordering::Acquire) {
         match link.poll(Instant::now())? {
             State::Closed => return Ok(()),
@@ -116,9 +131,13 @@ pub(super) fn run(
                     active.streaming = true;
                     start = Instant::now();
                     next = 0;
-                    audio_time = 0;
                     if let Some(q) = &samples {
                         q.lock().unwrap().clear();
+                        active.audio = Some(audio::Sender::new(
+                            link.socket.try_clone()?,
+                            link.tag,
+                            q.clone(),
+                        )?);
                     }
                     let _ = notify.send(status(active.format.codec, samples.is_some()));
                 }
@@ -158,22 +177,17 @@ pub(super) fn run(
             continue;
         }
         let active = stream.as_mut().unwrap();
-        let now = (start.elapsed().as_micros() * 9 / 100) as u64;
-        if let (Some(q), Some(enc)) = (&samples, &mut opus) {
-            while now >= audio_time + config::AUDIO_TICKS {
-                let mut pcm = [0.; config::AUDIO_SAMPLES];
-                {
-                    let mut queue = q.lock().unwrap();
-                    for v in &mut pcm {
-                        *v = queue.pop_front().unwrap_or_default();
-                    }
-                }
-                let mut buf = [0; wire::media::PAYLOAD];
-                let n = enc.encode_float(&pcm, &mut buf)?;
-                link.audio(&buf[..n])?;
-                audio_time += config::AUDIO_TICKS;
-            }
+        if link.refresh
+            && active.last_key.is_some()
+            && active.last_rate_change.elapsed() >= Duration::from_secs(1)
+        {
+            active.bitrate = next_bitrate(active.bitrate, true);
+            active.last_rate_change = Instant::now();
+        } else if !link.refresh && active.last_rate_change.elapsed() >= Duration::from_secs(5) {
+            active.bitrate = next_bitrate(active.bitrate, false);
+            active.last_rate_change = Instant::now();
         }
+        let now = (start.elapsed().as_micros() * 9 / 100) as u64;
         if now >= next {
             let key = active
                 .last_key
@@ -195,7 +209,7 @@ pub(super) fn run(
                 yuv::YuvStandardMatrix::Bt709,
                 yuv::YuvConversionMode::Balanced,
             )?;
-            match active.sender.submit(&nv12, now, key) {
+            match active.sender.submit(&nv12, now, key, active.bitrate) {
                 Ok(true) if key => {
                     active.last_key = Some(Instant::now());
                     link.refresh = false;

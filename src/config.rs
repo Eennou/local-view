@@ -37,5 +37,4 @@ pub const VIDEO_TICKS: u64 = 90_000 / FPS as u64;
 // Opus stereo, 20 ms per packet. PipeWire uses the same rate in pipewire.c.
 pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_SAMPLES: usize = AUDIO_RATE as usize * 2 / 50;
-pub const AUDIO_TICKS: u64 = 90_000 / 50;
 pub const AUDIO_QUEUE: usize = AUDIO_SAMPLES * 10;

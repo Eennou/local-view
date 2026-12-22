@@ -24,7 +24,6 @@ pub struct Link {
     next: Instant,
     last: Option<Instant>,
     started: Instant,
-    audio: u32,
 }
 
 impl Link {
@@ -46,7 +45,6 @@ impl Link {
             next: now,
             last: None,
             started: now,
-            audio: 0,
         })
     }
 
@@ -57,7 +55,6 @@ impl Link {
         self.started = now;
         self.next = now;
         self.refresh = false;
-        self.audio = 0;
     }
 
     pub fn poll(&mut self, now: Instant) -> Result<State> {
@@ -124,10 +121,5 @@ impl Link {
         } else {
             State::Connected
         })
-    }
-    pub fn audio(&mut self, bytes: &[u8]) -> io::Result<()> {
-        media::send_frame(&self.socket, self.tag, AUDIO, self.audio, bytes)?;
-        self.audio = self.audio.wrapping_add(1);
-        Ok(())
     }
 }

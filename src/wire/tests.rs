@@ -171,12 +171,12 @@ fn fragmented_access_units_loss_recovery_and_audio() {
         assert!(matches!(video.push(&first), (Part::Pending, false)));
         assert!(matches!(video.push(&first), (Part::Ignore, false)));
         let late = read(&peer);
-        assert!(matches!(video.push(&read(&peer)), (Part::Lost, true)));
-        assert!(matches!(video.push(&late), (Part::Ignore, false)));
+        assert!(matches!(video.push(&read(&peer)), (Part::Pending, false)));
+        assert!(matches!(video.push(&late), (Part::Complete(x), false) if x == key));
         send_frame(&link.socket, link.tag, AUDIO, 1, &[9, 7]).unwrap();
         assert!(matches!(audio.push(&read(&peer)),(Part::Complete(x),false) if x==[9,7]));
         send(0);
-        assert!(matches!(video.push(&read(&peer)), (Part::Pending, true)));
+        assert!(matches!(video.push(&read(&peer)), (Part::Pending, false)));
         assert!(matches!(video.push(&read(&peer)), (Part::Pending, false)));
         assert!(
             matches!(video.push(&read(&peer)),(Part::Complete(x),false) if x==key && video::independent(codec,&x))
