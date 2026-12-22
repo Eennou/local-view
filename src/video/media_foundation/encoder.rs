@@ -2,7 +2,7 @@ use super::{
     hardware, sample,
     transform::{self, Output, Runtime},
 };
-use crate::{config, video::Packet, Result};
+use crate::{config, video::Format, Result};
 use windows::{
     core::{Interface, GUID},
     Win32::{Media::MediaFoundation::*, System::Com::VARIANT},
@@ -19,18 +19,18 @@ impl EncoderFactory {
     }
     pub fn create(
         &self,
-        width: u32,
-        height: u32,
-        output: impl FnMut(Packet) + Send + 'static,
+        format: Format,
+        output: impl FnMut(Vec<u8>) -> Result<()> + 'static,
     ) -> Result<Encoder> {
         unsafe {
-            let candidates = hardware::encoders()?;
+            let candidates = hardware::transforms(format.codec, true)?;
             let mut last_error = String::new();
             for transform in candidates {
-                match configure(&transform, width, height) {
+                match configure(&transform, format) {
                     Ok((events, codec)) => {
                         return Ok(Encoder {
                             transform,
+                            subtype: hardware::subtype(format.codec),
                             codec,
                             events,
                             credits: 0,
@@ -42,24 +42,30 @@ impl EncoderFactory {
                     Err(e) => last_error = e.to_string(),
                 }
             }
-            Err(
-                format!("No usable hardware H.264 encoder in Media Foundation: {last_error}")
-                    .into(),
+            Err(format!(
+                "No usable hardware {} encoder in Media Foundation: {last_error}",
+                format.codec
             )
+            .into())
         }
     }
 }
 
 unsafe fn configure(
     transform: &IMFTransform,
-    width: u32,
-    height: u32,
+    format: Format,
 ) -> Result<(IMFMediaEventGenerator, ICodecAPI)> {
     let events = hardware::unlock(transform)?;
-    let encoded = transform::media_type(MFVideoFormat_H264, Some((width, height)))?;
+    let encoded = transform::media_type(hardware::subtype(format.codec), Some(format.size))?;
+    let profile = match format.codec {
+        crate::video::Codec::H264 => eAVEncH264VProfile_Main.0,
+        crate::video::Codec::H265 => eAVEncH265VProfile_Main_420_8.0,
+        crate::video::Codec::Av1 => 0,
+    };
+    encoded.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
     encoded.SetUINT32(&MF_MT_AVG_BITRATE, config::VIDEO_BITRATE.try_into()?)?;
     transform.SetOutputType(0, &encoded, 0)?;
-    let input = transform::media_type(MFVideoFormat_NV12, Some((width, height)))?;
+    let input = transform::media_type(MFVideoFormat_NV12, Some(format.size))?;
     transform.SetInputType(0, &input, 0)?;
     let codec: ICodecAPI = transform.cast()?;
     let _ = setting(&codec, &CODECAPI_AVEncMPVGOPSize, config::FPS * 5);
@@ -78,15 +84,16 @@ unsafe fn setting(codec: &ICodecAPI, key: &GUID, value: u32) -> Result<()> {
 
 pub struct Encoder {
     transform: IMFTransform,
+    subtype: GUID,
     codec: ICodecAPI,
     events: IMFMediaEventGenerator,
     credits: usize,
     drained: bool,
-    output: Box<dyn FnMut(Packet) + Send>,
+    output: Box<dyn FnMut(Vec<u8>) -> Result<()>>,
     _runtime: std::rc::Rc<Runtime>,
 }
 impl Encoder {
-    pub fn encode(&mut self, data: &[u8], pts: u64, keyframe: bool) -> Result<bool> {
+    pub fn encode(&mut self, data: &[u8], pts: u64, keyframe: bool) -> Result<()> {
         unsafe {
             self.wait_for(|encoder| encoder.credits > 0)?;
             if keyframe {
@@ -99,7 +106,7 @@ impl Encoder {
             self.credits -= 1;
             self.poll()?;
         }
-        Ok(true)
+        Ok(())
     }
     unsafe fn poll(&mut self) -> Result<()> {
         loop {
@@ -120,14 +127,7 @@ impl Encoder {
                         .map_err(|e| format!("Hardware encoder output: {e}"))?
                     {
                         Output::Sample(sample) => {
-                            let pts = sample
-                                .GetSampleTime()
-                                .ok()
-                                .map(|t| (t as u128 * 90_000 / 10_000_000) as u64);
-                            (self.output)(Packet {
-                                data: sample::bytes(&sample)?,
-                                pts,
-                            });
+                            (self.output)(sample::bytes(&sample)?)?;
                         }
                         Output::NeedInput => {
                             return Err("Hardware encoder signaled output without a sample".into())
@@ -137,7 +137,7 @@ impl Encoder {
                                 .transform
                                 .GetOutputAvailableType(0, 0)
                                 .map_err(|e| format!("Hardware encoder output format: {e}"))?;
-                            if media.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_H264 {
+                            if media.GetGUID(&MF_MT_SUBTYPE)? != self.subtype {
                                 return Err(
                                     "Hardware encoder changed to an unsupported video format"
                                         .into(),
@@ -166,6 +166,7 @@ impl Encoder {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn flush(&mut self) -> Result<()> {
         unsafe {
             self.transform

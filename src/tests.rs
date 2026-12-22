@@ -39,7 +39,7 @@ fn roundtrip(detailed: bool) {
                     continue;
                 };
                 if from == addr.into() {
-                    requested |= packet[..n].starts_with(rtp::REFRESH);
+                    requested |= packet[..n].starts_with(wire::REFRESH);
                     proxy.send_to(&packet[..n], sender.unwrap()).unwrap();
                 } else {
                     sender = Some(from);
@@ -60,35 +60,40 @@ fn roundtrip(detailed: bool) {
     let reader = thread::spawn(move || {
         receive::receive(socket, out, &flag, |q| Ok(tx.send(q)?)).map_err(|e| e.to_string())
     });
-    let mut sender = Worker::start(addr, true, move |samples| {
-        let q = samples.unwrap();
-        Ok(Box::new(move |frame, _, _| {
-            frame.width = 1920;
-            frame.height = 1080;
-            if frame.bgra.is_empty() {
-                frame.bgra.resize(1920 * 1080 * 4, 160);
-                if detailed {
-                    // Fixed rows of high-contrast, text-sized strokes.
-                    let mut seed = 42u32;
-                    for y in 40..1040 {
-                        for x in 40..1880 {
-                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                            if y % 18 < 11 && x % 9 < 6 && seed >> 30 == 0 {
-                                let i = (y * 1920 + x) * 4;
-                                frame.bgra[i..i + 3].fill(20);
+    let mut sender = Worker::start_with(
+        addr,
+        true,
+        video::Codecs(video::Codec::H264 as u8),
+        move |samples| {
+            let q = samples.unwrap();
+            Ok(Box::new(move |frame, _, _| {
+                frame.width = 1920;
+                frame.height = 1080;
+                if frame.bgra.is_empty() {
+                    frame.bgra.resize(1920 * 1080 * 4, 160);
+                    if detailed {
+                        // Fixed rows of high-contrast, text-sized strokes.
+                        let mut seed = 42u32;
+                        for y in 40..1040 {
+                            for x in 40..1880 {
+                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                if y % 18 < 11 && x % 9 < 6 && seed >> 30 == 0 {
+                                    let i = (y * 1920 + x) * 4;
+                                    frame.bgra[i..i + 3].fill(20);
+                                }
                             }
                         }
                     }
                 }
-            }
-            let mut pcm = q.lock().unwrap();
-            while pcm.len() < 6000 {
-                let a = (pcm.len() as f32 * 0.03).sin() * 0.1;
-                pcm.extend([a, a]);
-            }
-            Ok(())
-        }))
-    });
+                let mut pcm = q.lock().unwrap();
+                while pcm.len() < 6000 {
+                    let a = (pcm.len() as f32 * 0.03).sin() * 0.1;
+                    pcm.extend([a, a]);
+                }
+                Ok(())
+            }))
+        },
+    );
     let started = Instant::now();
     let deadline = started + Duration::from_secs(6);
     while Instant::now() < deadline
@@ -143,4 +148,71 @@ fn roundtrip(detailed: bool) {
         );
         assert!(delivered >= 45);
     }
+}
+
+#[test]
+#[ignore = "Requires a shared hardware codec for both sizes"]
+fn negotiate_and_resize() {
+    let picture = receive::Picture::default();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let out = picture.clone();
+    let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        receive::receive(socket, out, &flag, |q| Ok(audio_tx.send(q)?)).map_err(|e| e.to_string())
+    });
+    let large = Arc::new(AtomicBool::new(false));
+    let resize = large.clone();
+    let mut sender = Worker::start(addr, true, move |samples| {
+        let q = samples.unwrap();
+        Ok(Box::new(move |frame, _, _| {
+            q.lock().unwrap().resize(6000, 0.12);
+            (frame.width, frame.height) = if resize.load(Ordering::Acquire) {
+                (2560, 1440)
+            } else {
+                (640, 360)
+            };
+            frame
+                .bgra
+                .resize((frame.width * frame.height * 4) as usize, 160);
+            Ok(())
+        }))
+    });
+    for expected in [(640, 360), (2560, 1440)] {
+        let start = Instant::now();
+        loop {
+            if let Some(msg) = sender.ended() {
+                panic!("{msg}");
+            }
+            if let Some(msg) = sender.status() {
+                eprintln!("{expected:?} {msg}");
+            }
+            if picture
+                .lock()
+                .unwrap()
+                .pending
+                .take()
+                .is_some_and(|f| (f.width, f.height) == expected)
+            {
+                break;
+            }
+            assert!(
+                !reader.is_finished() && start.elapsed() < Duration::from_secs(15),
+                "Missing {expected:?}"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        large.store(true, Ordering::Release);
+    }
+    let audio = audio_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("No audio after negotiation");
+    assert!(!audio.lock().unwrap().is_empty());
+    stop.store(true, Ordering::Release);
+    reader.join().unwrap().unwrap();
 }

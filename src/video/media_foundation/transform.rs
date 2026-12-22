@@ -1,16 +1,16 @@
 use crate::Result;
 use windows::{
     core::GUID,
-    Win32::{Media::MediaFoundation::*, System::Com::*},
+    Win32::{Media::MediaFoundation::*, System::WinRT::*},
 };
 
 pub struct Runtime;
 impl Runtime {
     pub fn new() -> Result<Self> {
         unsafe {
-            CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED)?;
+            RoInitialize(RO_INIT_MULTITHREADED)?;
             if let Err(e) = MFStartup(0x20070, MFSTARTUP_FULL) {
-                CoUninitialize();
+                RoUninitialize();
                 return Err(e.into());
             }
         }
@@ -21,13 +21,9 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         unsafe {
             let _ = MFShutdown();
-            CoUninitialize();
+            RoUninitialize();
         }
     }
-}
-
-pub unsafe fn create(clsid: GUID) -> Result<IMFTransform> {
-    Ok(CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)?)
 }
 
 pub unsafe fn media_type(subtype: GUID, size: Option<(u32, u32)>) -> Result<IMFMediaType> {

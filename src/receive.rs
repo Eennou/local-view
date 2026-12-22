@@ -69,44 +69,6 @@ fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
     }
 }
 
-#[derive(Default)]
-struct Continuity {
-    next: Option<u16>,
-    last_request: Option<Instant>,
-}
-
-impl Continuity {
-    fn gap(&mut self, number: u16) -> bool {
-        self.next
-            .replace(number.wrapping_add(1))
-            .is_some_and(|n| n != number)
-    }
-
-    fn request(&mut self, now: Instant) -> bool {
-        if self
-            .last_request
-            .is_some_and(|t| now.duration_since(t) < rtp::REFRESH_INTERVAL)
-        {
-            return false;
-        }
-        self.last_request = Some(now);
-        true
-    }
-}
-
-#[test]
-fn loss_feedback_is_rate_limited() {
-    let mut stream = Continuity::default();
-    assert!(!stream.gap(u16::MAX));
-    assert!(!stream.gap(0));
-    assert!(stream.gap(2));
-    let now = Instant::now();
-    assert!(stream.request(now));
-    assert!(stream.gap(4));
-    assert!(!stream.request(now + rtp::REFRESH_INTERVAL / 2));
-    assert!(stream.request(now + rtp::REFRESH_INTERVAL));
-}
-
 pub fn listen(picture: Picture) -> Result<Worker> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, config::STREAM_PORT))?;
     // Keep IDR bursts queued while the driver submits the preceding frame.
@@ -130,19 +92,12 @@ pub(super) fn receive<P>(
     stop: &AtomicBool,
     play: impl Fn(Samples) -> Result<P>,
 ) -> Result<()> {
-    let viewport = picture.clone();
-    let decoder = video_worker::Decoder::new(picture)?;
     let mut audio = opus::Decoder::new(config::AUDIO_RATE, opus::Channels::Stereo)?;
     let samples = Samples::default();
     let mut playback = None;
     let mut packet = [0; 65536];
-    let mut source = None;
+    let mut source: Option<Session> = None;
     let mut last_peer = None;
-    let mut last = Instant::now();
-    let mut continuity = Continuity::default();
-    let mut video = Vec::new();
-    let mut audio_pes = Vec::new();
-    let mut synced = false;
     let discovery = if socket.local_addr()?.port() == config::STREAM_PORT {
         Some(discovery::Responder::new().map_err(|e| {
             format!(
@@ -154,15 +109,13 @@ pub(super) fn receive<P>(
         None
     };
     while !stop.load(Ordering::Acquire) {
-        decoder.check()?;
-        if source.is_some() && last.elapsed() >= IDLE {
+        if source.as_ref().is_some_and(|s| s.last.elapsed() >= IDLE) {
             source = None;
-            continuity = Continuity::default();
-            video.clear();
-            audio_pes.clear();
-            synced = false;
             samples.lock().unwrap().clear();
             playback = None;
+        }
+        if let Some(active) = &mut source {
+            active.reply(&socket, false);
         }
         if let Some(server) = &discovery {
             server.poll(source.is_none());
@@ -177,7 +130,7 @@ pub(super) fn receive<P>(
             {
                 continue
             }
-            Err(e) if rtp::transient(&e) => continue,
+            Err(e) if wire::transient(&e) => continue,
             Err(e) => return Err(e.into()),
         };
         let std::net::IpAddr::V4(ip) = from.ip() else {
@@ -186,153 +139,79 @@ pub(super) fn receive<P>(
         if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
             continue;
         }
-        if n == 8 && &packet[..4] == rtp::PING {
-            let id = [packet[4], packet[5], packet[6], packet[7]];
-            if source.is_none() || source == Some((from, id)) {
-                last_peer = Some((from, id));
-                let (bounds, changed) = {
-                    let p = viewport.lock().unwrap();
-                    (p.bounds, p.resized)
-                };
-                if bounds != (0, 0) && !changed.is_some_and(|t| t.elapsed() < config::RESIZE_DELAY)
-                {
-                    let mut msg = [0; 12];
-                    msg[..8].copy_from_slice(&rtp::signal(rtp::RESIZE, id));
-                    msg[8..10].copy_from_slice(&(bounds.0.min(65535) as u16).to_be_bytes());
-                    msg[10..].copy_from_slice(&(bounds.1.min(65535) as u16).to_be_bytes());
-                    let _ = socket.send_to(&msg, from);
-                }
-                let _ = socket.send_to(&rtp::signal(rtp::ALIVE, id), from);
-            }
+        let b = &packet[..n];
+        let Some(tag) = wire::Tag::parse(b) else {
             continue;
-        }
-        if !(200..=1328).contains(&n) || packet[..2] != [128, 33] || (n - 12) % 188 != 0 {
-            continue;
-        }
-        let id = (from, [packet[8], packet[9], packet[10], packet[11]]);
-        if source != Some(id) {
-            if source.is_some() {
+        };
+        if let Some(active) = &source {
+            if !active.allows(from, tag) {
                 continue;
             }
-            source = Some(id);
-            last_peer = Some(id);
         }
-        last = Instant::now();
-        let number = u16::from_be_bytes([packet[2], packet[3]]);
-        if continuity.gap(number) {
-            video.clear();
-            audio_pes.clear();
-            synced = false;
-            if continuity.request(last) {
-                let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);
-            }
-        }
-        for ts in packet[12..n].chunks_exact(188) {
-            if ts[0] != 0x47 || ts[1] & 128 != 0 || ts[3] & 16 == 0 {
-                continue;
-            }
-            let pid = u16::from_be_bytes([ts[1] & 31, ts[2]]);
-            let offset = if ts[3] & 32 != 0 {
-                5 + ts[4] as usize
-            } else {
-                4
+        let proposal = wire::offer(b);
+        if b == tag.signal(wire::HELLO) || proposal.is_some() {
+            last_peer = Some((from, tag));
+            let (bounds, changed) = {
+                let p = picture.lock().unwrap();
+                (p.bounds, p.resized)
             };
-            if offset >= 188 {
+            let view = if changed.is_some_and(|t| t.elapsed() < config::RESIZE_DELAY) {
+                (0, 0)
+            } else {
+                bounds
+            };
+            let _ = socket.send_to(&tag.view(view), from);
+            let Some(format) = proposal else { continue };
+            if source.as_ref().is_none_or(|s| s.tag != tag) {
+                drop(source.take());
+                picture.lock().unwrap().pending = None;
+                samples.lock().unwrap().clear();
+                audio.reset_state()?;
+                source = Some(Session::new(from, tag, format, picture.clone()));
+            }
+            let active = source.as_mut().unwrap();
+            if active.format != format {
                 continue;
             }
-            let data = &ts[offset..];
-            let start = ts[1] & 64 != 0;
-            // Local View uses fixed PIDs and one PES per encoded access unit.
-            if pid == 0x101 {
-                if start {
-                    if !synced
-                        && video
-                            .windows(4)
-                            .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == 7)
-                    {
-                        synced = true;
+            active.last = Instant::now();
+            active.reply(&socket, true);
+            continue;
+        }
+        let Some(active) = source.as_mut() else {
+            continue;
+        };
+        if tag != active.tag || !active.accepted() {
+            continue;
+        }
+        if &b[..4] == wire::VIDEO {
+            active.video(b, &socket);
+        } else if &b[..4] == wire::AUDIO {
+            if let (wire::media::Part::Complete(bytes), _) = active.audio.push(b) {
+                let mut pcm = [0.; config::AUDIO_SAMPLES];
+                if let Ok(count) = audio.decode_float(&bytes, &mut pcm, false) {
+                    if playback.is_none() {
+                        playback = Some(play(samples.clone())?);
                     }
-                    if synced && !video.is_empty() {
-                        if !decoder.submit(&video)? {
-                            synced = false;
-                            if continuity.request(last) {
-                                let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);
-                            }
-                        }
-                    } else if !synced && !video.is_empty() && continuity.request(last) {
-                        // Retry lost feedback, including when we joined mid-GOP.
-                        let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);
+                    let mut q = samples.lock().unwrap();
+                    q.extend(&pcm[..count * 2]);
+                    while q.len() > 11520 {
+                        q.pop_front();
                     }
-                    video.clear();
-                    if let Some(payload) = payload(data, 0xe0) {
-                        video.extend(payload);
-                    }
-                } else if !video.is_empty() {
-                    if video.len() + data.len() > 8 * 1024 * 1024 {
-                        video.clear();
-                        synced = false;
-                    } else {
-                        video.extend(data);
-                    }
-                }
-            } else if pid == 0x102 {
-                if start {
-                    audio_pes.clear();
-                    if payload(data, 0xbd).is_none() {
-                        continue;
-                    }
-                } else if audio_pes.is_empty() {
-                    continue;
-                }
-                audio_pes.extend(data);
-                let size = 6 + u16::from_be_bytes([audio_pes[4], audio_pes[5]]) as usize;
-                if audio_pes.len() >= size {
-                    if let Some(bytes) = opus_data(&audio_pes[..size]) {
-                        let mut pcm = [0.; config::AUDIO_SAMPLES];
-                        if let Ok(count) = audio.decode_float(bytes, &mut pcm, false) {
-                            if playback.is_none() {
-                                playback = Some(play(samples.clone())?);
-                            }
-                            let mut q = samples.lock().unwrap();
-                            q.extend(&pcm[..count * 2]);
-                            while q.len() > 11520 {
-                                q.pop_front();
-                            }
-                        }
-                    }
-                    audio_pes.clear();
                 }
             }
         }
     }
-    // Only a local Stop or closing the viewer sets the stop flag. Silence is not a close.
-    if let Some((peer, id)) = last_peer {
+    if let Some((peer, tag)) = last_peer {
         for _ in 0..3 {
-            let _ = socket.send_to(&rtp::signal(rtp::CLOSED, id), peer);
+            let _ = socket.send_to(&tag.signal(wire::CLOSED), peer);
         }
     }
     Ok(())
 }
 
-fn payload(pes: &[u8], kind: u8) -> Option<&[u8]> {
-    if pes.get(..4)? != [0, 0, 1, kind] {
-        return None;
-    }
-    pes.get(9 + *pes.get(8)? as usize..)
-}
-fn opus_data(pes: &[u8]) -> Option<&[u8]> {
-    let mut bytes = payload(pes, 0xbd)?.strip_prefix(&[127, 224])?;
-    let mut len = 0;
-    loop {
-        let (&n, rest) = bytes.split_first()?;
-        bytes = rest;
-        len += n as usize;
-        if n != 255 {
-            break;
-        }
-    }
-    bytes.get(..len)
-}
+mod session;
+use session::Session;
+
 #[test]
 fn resize_and_reconnect() {
     let mut p = Playback::default();

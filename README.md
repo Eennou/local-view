@@ -20,12 +20,27 @@ Closing the player or pressing **Stop** tells the sender to stop. If you close t
 # !! **TRAFFIC IS UNENCRYPTED** !!
 Don't even think about using it on non-local or hostile networks. Well, I don't recommend even using it on local networks, but I am stupid enough to be ignorant. Nothing bad will not happen *probably*, but your stream will be seen by everyone. **Maybe I will add encryption later.**
 
-## Requirements
+## Video and compatibility
 
-Windows uses hardware H.264 encoding through Media Foundation and hardware decoding through Direct3D 11/DXVA. Windows N editions may need the Media Feature Pack. Linux uses VA-API and needs `libva`, `libva-drm`, and a compatible driver. The GPU and driver must support H.264 encoding on the sender and decoding on the receiver. Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback.
+Use a **protocol v3 build on both computers**. Earlier versions use different discovery messages and MPEG-TS over RTP. They will not appear in the device list. Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback.
 
-## ~~Requirements~~ Recommendations
-Use the same version on both computers, not yet implemented version checking.
+Local View tries **AV1 → H.265 (HEVC) → H.264** in that order to favor compression efficiency at the configured bitrate. Latency and frame rate depend on the driver, hardware, capture path and network. The sender shows the selected codec in its status line.
+
+For each codec, Local View tries Vulkan Video first where implemented. If initialization or processing fails it can retry with the platform backend. The sender opens one hardware encoder at the captured resolution and offers that format. The receiver checks its decoder and confirms the same format and dimensions before streaming starts. A failed encoder or decoder moves negotiation to the next candidate. If none works, sharing stops with an error. There is no software video fallback.
+
+| Platform | Hardware encoder candidates | Hardware decoder candidates |
+| --- | --- | --- |
+| Windows | AV1, H.265, H.264 | AV1, H.265, H.264 |
+| Linux | AV1, H.265, H.264 | H.265, H.264 |
+
+These are runtime candidates for progressive 8-bit 4:2:0 video (NV12). Only the sender needs an encoder and only the viewer needs a decoder. For example, a Linux sender can try AV1 with a Windows viewer even though the Linux backend cannot decode it.
+
+- Vulkan Video uses the system Vulkan loader and GPU driver. The current backend (`gpu-video` without `wgpu`) encodes H.264 and H.265 and decodes H.264. HEVC decoding and AV1 still depend on the platform backends. Vulkan is optional at runtime.
+- The Windows fallback uses hardware Media Foundation encoders and compatible Media Foundation decoders with Direct3D 11/DXVA on the default adapter. Windows N editions may need the Media Feature Pack. HEVC and AV1 may require a working, licensed Windows video extension. An installed extension can still fail to activate.
+- The Linux fallback uses VA-API with `libva`, `libva-drm`, an accessible DRM render node and a compatible driver such as `intel-media-driver` on recent Intel hardware. The current `kodecs-vaapi` release supports AV1 encoding only. Its decoder creates the final VA context when the first picture arrives.
+- Hardware support can vary with resolution and alignment. Windows tests covered Vulkan H.264 encode/decode and H.265 encode at 2560×1440. Verify the selected codec, audio and frame delivery on your specific devices.
+
+Protocol v3 uses a private UDP format. Each video frame carries an Annex B access unit for H.264/H.265 or a low-overhead AV1 temporal unit. Opus packets have their own sequence numbers. Each reconnect or resolution change negotiates a fresh stream. After video loss or decoder queue overflow, playback resumes at a keyframe with its configuration headers.
 
 ## Build
 
