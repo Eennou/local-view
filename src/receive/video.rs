@@ -7,6 +7,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
+    time::Duration,
 };
 
 const STARTING: u8 = 0;
@@ -72,6 +73,7 @@ fn decode(
     status: &AtomicU8,
     frames: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
+    video::vulkan_probe::report_once();
     let mut resizer = Resizer::new();
     let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let out = delivered.clone();
@@ -127,10 +129,40 @@ fn decode(
         status.store(READY, Ordering::Release);
         let mut missing = 0;
         loop {
-            let Ok(frame) = frames.recv() else {
-                return Ok(());
+            let frame = match frames.recv_timeout(Duration::from_millis(10)) {
+                Ok(frame) => frame,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if status.load(Ordering::Acquire) != REFRESH {
+                        if let Err(error) = vk.poll(&mut output) {
+                            eprintln!("Vulkan decoder output failed, switching to platform decoder: {error}");
+                            status.store(REFRESH, Ordering::Release);
+                            break;
+                        }
+                    }
+                    continue;
+                }
             };
+            if status.load(Ordering::Acquire) == REFRESH {
+                if !video::independent(format.codec, &frame) {
+                    continue;
+                }
+                if let Err(error) = vk.reset() {
+                    eprintln!(
+                        "Vulkan decoder reset failed, switching to platform decoder: {error}"
+                    );
+                    break;
+                }
+                missing = 0;
+            }
             let result = vk.decode(&frame, &mut output);
+            if matches!(result, Ok(true)) {
+                status.store(REFRESH, Ordering::Release);
+                continue;
+            }
+            if result.is_ok() {
+                status.store(READY, Ordering::Release);
+            }
             if delivered.swap(false, Ordering::Relaxed) {
                 missing = 0;
             } else {

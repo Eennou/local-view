@@ -75,6 +75,7 @@ fn encode(
     frames: mpsc::Receiver<Input>,
     ready: mpsc::SyncSender<()>,
 ) -> Result<()> {
+    super::vulkan_probe::report_once();
     let mut headers = Headers::default();
     let mut first_packet = true;
     let mut number = 0u32;

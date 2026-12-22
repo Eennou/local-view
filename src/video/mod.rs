@@ -1,5 +1,8 @@
 mod bitstream;
 mod codec;
+#[allow(dead_code)]
+mod hevc_parser;
+pub(crate) mod vulkan_probe;
 pub mod vulkan;
 mod worker;
 pub use bitstream::independent;

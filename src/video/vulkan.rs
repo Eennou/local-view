@@ -1,181 +1,199 @@
-//! Keep GPU callbacks short. Conversion and packet pacing run on our own workers.
+//! Vulkan Video adapter for CPU-resident NV12 frames.
 use super::{Codec, Format, Picture};
 use crate::{config, Result};
-use gpu_video::{capabilities::DeviceType, parameters::*, *};
-use std::{num::NonZeroU32, sync::mpsc, time::Duration};
+use pixelforge::{
+    decoder::{DecodeConfig, DecodeStatus, FramePoll},
+    BitDepth, ChromaFormat, EncodeConfig, Frame, RateControl, VideoContextBuilder, YuvDownloader,
+    YuvLayout, YuvUploader,
+};
 
-fn open<T>(mut create: impl FnMut(VideoDevice) -> Result<T>) -> Result<T> {
-    let instance = VideoInstance::new(&VideoInstanceDescriptor::default())?;
-    let mut error: Box<dyn std::error::Error> = "No compatible Vulkan Video device".into();
-    for adapter in instance.iter_adapters()? {
-        if matches!(adapter.info().device_type, DeviceType::Cpu) {
-            continue;
-        }
-        let Ok(device) = adapter.create_device(&VideoDeviceDescriptor::default()) else {
-            continue;
-        };
-        match create(device) {
-            Ok(codec) => return Ok(codec),
-            Err(e) => error = e,
-        }
+fn codec(codec: Codec) -> pixelforge::Codec {
+    match codec {
+        Codec::H264 => pixelforge::Codec::H264,
+        Codec::H265 => pixelforge::Codec::H265,
+        Codec::Av1 => pixelforge::Codec::AV1,
     }
-    Err(error)
 }
 
-enum Engine {
-    Avc(BytesEncoderH264),
-    Hevc(BytesEncoderH265),
+fn require_hardware(context: &pixelforge::VideoContext) -> Result<()> {
+    // pixelforge uses its own ash build, so compare Vulkan's numeric device type.
+    if context.device_properties().device_type.as_raw() == ash::vk::PhysicalDeviceType::CPU.as_raw()
+    {
+        return Err("Vulkan Video selected a software device".into());
+    }
+    Ok(())
 }
+
 pub struct Encoder {
-    engine: Engine,
+    encoder: pixelforge::Encoder,
+    uploader: YuvUploader,
     size: (u32, u32),
-    packets: mpsc::Receiver<Vec<u8>>,
-}
-
-fn params<P>(profile: P) -> EncoderOutputParameters<P> {
-    let mut settings = VideoDevice::encoder_output_parameters_low_latency(
-        profile,
-        RateControl::ConstantBitrate {
-            bitrate: config::VIDEO_BITRATE,
-            virtual_buffer_size: Duration::from_secs(1),
-        },
-    );
-    settings.color_space = Some(ColorSpace::BT709);
-    settings.color_range = Some(ColorRange::Limited);
-    settings.idr_period = NonZeroU32::new(config::FPS * 5);
-    settings.max_references = NonZeroU32::new(1);
-    settings.inline_stream_params = Some(true);
-    settings
 }
 
 impl Encoder {
     pub fn new(format: Format) -> Result<Self> {
-        if format.codec == Codec::Av1 {
-            return Err("No Vulkan AV1 encoder backend".into());
+        if !super::valid(format.size) {
+            return Err("Invalid video size".into());
         }
-        let (w, h) = format.size;
-        let input_parameters = VideoParameters {
-            width: w.try_into()?,
-            height: h.try_into()?,
-            target_framerate: config::FPS.into(),
-        };
-        open(|device| {
-            let caps = device.encode_capabilities();
-            let cap = match format.codec {
-                Codec::H264 => caps.h264.and_then(|c| c.main_profile),
-                Codec::H265 => caps.h265.and_then(|c| c.main_profile),
-                Codec::Av1 => None,
-            }
-            .ok_or("Vulkan encode profile unavailable")?;
-            if !(cap.min_width..=cap.max_width).contains(&w)
-                || !(cap.min_height..=cap.max_height).contains(&h)
-                || !cap.rate_control.cbr_supported
-            {
-                return Err("Unsupported Vulkan encode size or rate control".into());
-            }
-            let (tx, packets) = mpsc::sync_channel(1);
-            let output = move |chunk: EncodedOutputChunk<Vec<u8>>| {
-                let _ = tx.try_send(chunk.data);
-            };
-            let engine = match format.codec {
-                Codec::H264 => Engine::Avc(device.create_bytes_encoder_h264(
-                    EncoderParametersH264 {
-                        input_parameters,
-                        output_parameters: params(ProfileH264::Main),
-                        max_in_flight_submissions: Some(1),
-                    },
-                    output,
-                )?),
-                Codec::H265 => Engine::Hevc(device.create_bytes_encoder_h265(
-                    EncoderParametersH265 {
-                        input_parameters,
-                        output_parameters: params(ProfileH265::Main),
-                        max_in_flight_submissions: Some(1),
-                    },
-                    output,
-                )?),
-                Codec::Av1 => unreachable!(),
-            };
-            Ok(Self {
-                engine,
-                packets,
-                size: format.size,
+        let codec = codec(format.codec);
+        let context = VideoContextBuilder::new()
+            .app_name("Local View")
+            .require_encode(codec)
+            .build()?;
+        require_hardware(&context)?;
+        let settings = EncodeConfig::new(codec, format.size.0, format.size.1)
+            .with_frame_rate(config::FPS, 1)
+            .with_rate_control(RateControl::Cbr {
+                bitrate: config::VIDEO_BITRATE.try_into()?,
             })
+            .with_gop_size(config::FPS * 5)
+            .with_max_reference_frames(1);
+        let encoder = pixelforge::Encoder::new(context, settings)?;
+        let uploader = YuvUploader::for_encoder(&encoder)?;
+        Ok(Self {
+            encoder,
+            uploader,
+            size: format.size,
         })
     }
-    pub fn encode(&mut self, frame: &[u8], pts: u64, key: bool) -> Result<Vec<u8>> {
-        let input = InputFrame {
-            data: RawFrameRef {
-                frame,
-                width: self.size.0,
-                height: self.size.1,
-            },
-            pts: Some(pts),
-        };
-        match &mut self.engine {
-            Engine::Avc(enc) => enc.encode(&input, key)?,
-            Engine::Hevc(enc) => enc.encode(&input, key)?,
+
+    pub fn encode(&mut self, frame: &[u8], _pts: u64, key: bool) -> Result<Vec<u8>> {
+        let expected = YuvLayout::Nv12.frame_size(self.size.0, self.size.1);
+        if frame.len() != expected {
+            return Err("Invalid NV12 frame size".into());
         }
-        Ok(self.packets.recv_timeout(Duration::from_secs(2))?)
+        if key {
+            self.encoder.request_idr();
+        }
+        let slot = self.encoder.input_slot()?;
+        self.uploader.upload_to(&slot, YuvLayout::Nv12, frame)?;
+        let packet = pollster::block_on(self.encoder.submit(Frame::input(slot))?)?;
+        Ok(packet.data)
     }
 }
 
 pub struct Decoder {
-    decoder: BytesDecoderH264,
-    pictures: mpsc::Receiver<Picture>,
+    decoder: pixelforge::decoder::Decoder,
+    downloader: YuvDownloader,
+    sequence: u64,
 }
+
 impl Decoder {
     pub fn new(format: Format) -> Result<Self> {
-        if format.codec != Codec::H264 {
-            return Err("Vulkan decoder backend supports only H.264".into());
+        if !super::valid(format.size) {
+            return Err("Invalid video size".into());
         }
-        let (w, h) = format.size;
-        open(|device| {
-            let caps = device
-                .decode_capabilities()
-                .h264
-                .and_then(|c| c.main_profile)
-                .ok_or("Vulkan H.264 Main unavailable")?;
-            if !(caps.min_width..=caps.max_width).contains(&w)
-                || !(caps.min_height..=caps.max_height).contains(&h)
-            {
-                return Err("Unsupported Vulkan decode size".into());
-            }
-            let (tx, pictures) = mpsc::sync_channel(3);
-            let decoder = device.create_bytes_decoder_h264(
-                DecoderParameters {
-                    usage_flags: DecoderUsage::Streaming,
-                    max_in_flight_submissions: 0,
-                    ..Default::default()
-                },
-                move |out| {
-                    let raw = out.data;
-                    let _ = tx.try_send(Picture {
-                        width: raw.width,
-                        height: raw.height,
-                        nv12: raw.frame,
-                    });
-                },
-            )?;
-            Ok(Self { decoder, pictures })
+        let codec = codec(format.codec);
+        let context = VideoContextBuilder::new()
+            .app_name("Local View")
+            .require_decode(codec)
+            .build()?;
+        require_hardware(&context)?;
+        let decoder = pixelforge::decoder::Decoder::new(context.clone(), DecodeConfig::new(codec))?;
+        let downloader = YuvDownloader::new(&context)?;
+        Ok(Self {
+            decoder,
+            downloader,
+            sequence: 0,
         })
     }
-    pub fn decode(&mut self, bytes: &[u8], mut output: impl FnMut(Picture)) -> Result<()> {
-        self.decoder.decode(EncodedInputChunk {
-            data: bytes,
-            pts: None,
-        })?;
-        self.decoder.process_event(DecoderEvent::SignalFrameEnd)?;
-        for p in self.pictures.try_iter() {
-            output(p);
+
+    /// Returns true if the stream needs a new keyframe.
+    pub fn decode(&mut self, bytes: &[u8], mut output: impl FnMut(Picture)) -> Result<bool> {
+        let status = self.decoder.decode(bytes, self.sequence)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        self.drain(&mut output)?;
+        Ok(matches!(status, DecodeStatus::NeedsKeyframe))
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.decoder.reset()?;
+        self.drain(|_| {})
+    }
+
+    pub fn poll(&mut self, output: impl FnMut(Picture)) -> Result<()> {
+        self.drain(output)
+    }
+
+    fn drain(&mut self, mut output: impl FnMut(Picture)) -> Result<()> {
+        while let FramePoll::Frame(frame) = self.decoder.try_next_frame()? {
+            let mut raw = self.downloader.download(&frame)?;
+            if raw.bit_depth != BitDepth::Eight || raw.chroma_format != ChromaFormat::Yuv420 {
+                return Err("Vulkan decoder returned unsupported pixel format".into());
+            }
+            raw.y.append(&mut raw.uv);
+            output(Picture {
+                width: raw.width,
+                height: raw.height,
+                nv12: raw.y,
+            });
         }
         Ok(())
     }
 }
 
 #[test]
-#[ignore = "Requires hardware Vulkan H.264 encode/decode and H.265 encode"]
-fn vulkan_video_frames() {
+#[ignore = "Requires Vulkan Video AV1 decode hardware"]
+fn hardware_av1_decode() {
+    // A 12-frame 320x240 low-overhead AV1 stream generated from a gray image;
+    // each range is one temporal unit, as it arrives over the wire.
+    let data = include_bytes!("fixtures/av1-gray.obu");
+    let offsets = [0, 40, 65, 88, 110, 135, 156, 196, 221, 244, 266, 291, 312];
+    let format = Format {
+        codec: Codec::Av1,
+        size: (320, 240),
+    };
+    let mut decoder = Decoder::new(format).unwrap();
+    let mut count = 0;
+    let mut output = |p: Picture| {
+        assert_eq!((p.width, p.height), format.size);
+        assert_eq!(p.nv12.len(), 320 * 240 * 3 / 2);
+        assert!(p.nv12[2000].abs_diff(126) < 8);
+        count += 1;
+    };
+    assert!(decoder
+        .decode(&data[offsets[1]..offsets[2]], &mut output)
+        .unwrap());
+    decoder.reset().unwrap();
+    for (i, range) in offsets.windows(2).enumerate() {
+        let frame = &data[range[0]..range[1]];
+        if i == 0 || i == 6 {
+            assert!(super::independent(Codec::Av1, frame));
+        }
+        decoder.decode(frame, &mut output).unwrap();
+    }
+    decoder.decoder.flush().unwrap();
+    decoder.drain(&mut output).unwrap();
+    assert_eq!(count, 12);
+}
+
+#[test]
+#[ignore = "Requires Vulkan Video AV1 decode hardware"]
+fn hardware_delivers_frame_without_following_input() {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    let data = include_bytes!("fixtures/av1-gray.obu");
+    let mut decoder = Decoder::new(Format {
+        codec: Codec::Av1,
+        size: (320, 240),
+    })
+    .unwrap();
+    let count = Cell::new(0);
+    let output = |_: Picture| count.set(count.get() + 1);
+    assert!(!decoder.decode(&data[..40], &output).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while count.get() == 0 && Instant::now() < deadline {
+        decoder.poll(&output).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(count.get(), 1);
+}
+
+#[test]
+#[ignore = "Requires Vulkan Video H.264 and H.265 encode/decode hardware"]
+fn hardware_roundtrip() {
     use super::{bitstream::Headers, independent};
     for codec in [Codec::H264, Codec::H265] {
         let format = Format {
@@ -183,31 +201,75 @@ fn vulkan_video_frames() {
             size: (2560, 1440),
         };
         let mut encoder = Encoder::new(format).unwrap();
-        let mut decoder = (codec == Codec::H264).then(|| Decoder::new(format).unwrap());
+        let mut decoder = Decoder::new(format).unwrap();
         let mut headers = Headers::default();
-        let mut decoded = 0;
         let frame = vec![128; 2560 * 1440 * 3 / 2];
-        for i in 0..10 {
+        let mut decoded = 0;
+        for i in 0..15 {
             let key = i % 5 == 0;
             let mut data = encoder.encode(&frame, i * 3000, key).unwrap();
             assert!(headers.prepare(codec, &mut data).unwrap());
             if key {
                 assert!(independent(codec, &data));
             }
-            if let Some(decoder) = &mut decoder {
-                decoder
-                    .decode(&data, |p| {
-                        assert_eq!((p.width, p.height), format.size);
-                        assert_eq!(p.nv12.len(), frame.len());
-                        assert!(p.nv12[2000].abs_diff(128) < 6);
-                        decoded += 1;
-                    })
-                    .unwrap();
-            }
+            decoder
+                .decode(&data, |p| {
+                    assert_eq!((p.width, p.height), format.size);
+                    assert_eq!(p.nv12.len(), frame.len());
+                    assert!(p.nv12[2000].abs_diff(128) < 6);
+                    decoded += 1;
+                })
+                .unwrap();
         }
-        eprintln!("{codec} 10 encoded, {decoded} decoded");
-        if decoder.is_some() {
-            assert!(decoded >= 7);
-        }
+        assert!(decoded >= 7, "{codec}: only {decoded} frames decoded");
     }
+}
+
+#[test]
+#[ignore = "Requires Vulkan Video AV1 encode and decode hardware"]
+fn hardware_av1_roundtrip_if_available() {
+    let format = Format {
+        codec: Codec::Av1,
+        size: (2560, 1440),
+    };
+    let context = match VideoContextBuilder::new()
+        .require_encode(pixelforge::Codec::AV1)
+        .build()
+    {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("SKIPPED Vulkan AV1 encoding: {error}");
+            return;
+        }
+    };
+    require_hardware(&context).expect("AV1 encode selected a software device");
+    drop(context);
+    let mut encoder = Encoder::new(format).expect("AV1 encoder initialization failed");
+    let mut decoder = Decoder::new(format).expect("AV1 encode available but decoder unavailable");
+    let mut headers = super::bitstream::Headers::default();
+    let frame = vec![128; 2560 * 1440 * 3 / 2];
+    let mut decoded = 0;
+    for i in 0..15 {
+        let key = i % 5 == 0;
+        let mut data = encoder.encode(&frame, i * 3000, key).unwrap();
+        assert!(headers.prepare(Codec::Av1, &mut data).unwrap());
+        if key {
+            assert!(super::independent(Codec::Av1, &data));
+        }
+        assert!(!decoder
+            .decode(&data, |p| {
+                assert_eq!((p.width, p.height), format.size);
+                assert_eq!(p.nv12.len(), frame.len());
+                decoded += 1;
+            })
+            .unwrap());
+    }
+    decoder.decoder.flush().unwrap();
+    decoder
+        .drain(|p| {
+            assert_eq!((p.width, p.height), format.size);
+            decoded += 1;
+        })
+        .unwrap();
+    assert!(decoded >= 12, "AV1: only {decoded} frames decoded");
 }

@@ -31,14 +31,14 @@ For each codec, Local View tries Vulkan Video first where implemented. If initia
 | Platform | Hardware encoder candidates | Hardware decoder candidates |
 | --- | --- | --- |
 | Windows | AV1, H.265, H.264 | AV1, H.265, H.264 |
-| Linux | AV1, H.265, H.264 | H.265, H.264 |
+| Linux | AV1, H.265, H.264 | AV1, H.265, H.264 |
 
-These are runtime candidates for progressive 8-bit 4:2:0 video (NV12). Only the sender needs an encoder and only the viewer needs a decoder. For example, a Linux sender can try AV1 with a Windows viewer even though the Linux backend cannot decode it.
+These are runtime candidates for progressive 8-bit 4:2:0 video (NV12). Only the sender needs an encoder and only the viewer needs a decoder. AV1 decoding on Linux requires a Vulkan Video driver that supports it; the VA-API fallback does not provide AV1 decoding.
 
-- Vulkan Video uses the system Vulkan loader and GPU driver. The current backend (`gpu-video` without `wgpu`) encodes H.264 and H.265 and decodes H.264. HEVC decoding and AV1 still depend on the platform backends. Vulkan is optional at runtime.
+- Vulkan Video uses the system Vulkan loader and GPU driver through `pixelforge`, without FFmpeg or wgpu. It supports H.264, H.265 and AV1 in both directions when the device and driver provide the corresponding profiles and queues. Vulkan is optional at runtime.
 - The Windows fallback uses hardware Media Foundation encoders and compatible Media Foundation decoders with Direct3D 11/DXVA on the default adapter. Windows N editions may need the Media Feature Pack. HEVC and AV1 may require a working, licensed Windows video extension. An installed extension can still fail to activate.
 - The Linux fallback uses VA-API with `libva`, `libva-drm`, an accessible DRM render node and a compatible driver such as `intel-media-driver` on recent Intel hardware. The current `kodecs-vaapi` release supports AV1 encoding only. Its decoder creates the final VA context when the first picture arrives.
-- Hardware support can vary with resolution and alignment. Windows tests covered Vulkan H.264 encode/decode and H.265 encode at 2560×1440. Verify the selected codec, audio and frame delivery on your specific devices.
+- Hardware support can vary with resolution and alignment. On the available Windows GPU, Vulkan H.264 and H.265 encode/decode passed at 2560×1440, and AV1 decode passed at 320×240. This GPU does not provide Vulkan AV1 encoding, so that path still needs testing on supported hardware. Verify the selected codec, audio and frame delivery on your specific devices.
 
 Protocol v3 uses a private UDP format. Each video frame carries an Annex B access unit for H.264/H.265 or a low-overhead AV1 temporal unit. Opus packets have their own sequence numbers. Each reconnect or resolution change negotiates a fresh stream. After video loss or decoder queue overflow, playback resumes at a keyframe with its configuration headers.
 

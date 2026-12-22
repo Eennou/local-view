@@ -4,16 +4,22 @@ use std::net::UdpSocket;
 #[test]
 #[ignore = "H.264 encode and decode integration test"]
 fn native_roundtrip() {
-    roundtrip(false);
+    roundtrip(false, video::Codec::H264);
 }
 
 #[test]
 #[ignore = "H.264 encode and decode integration test"]
 fn detailed_desktop_roundtrip() {
-    roundtrip(true);
+    roundtrip(true, video::Codec::H264);
 }
 
-fn roundtrip(detailed: bool) {
+#[test]
+#[ignore = "Requires H.265 hardware encode and decode"]
+fn h265_loss_recovery_with_audio() {
+    roundtrip(true, video::Codec::H265);
+}
+
+fn roundtrip(detailed: bool, codec: video::Codec) {
     let picture = receive::Picture::default();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
@@ -60,40 +66,35 @@ fn roundtrip(detailed: bool) {
     let reader = thread::spawn(move || {
         receive::receive(socket, out, &flag, |q| Ok(tx.send(q)?)).map_err(|e| e.to_string())
     });
-    let mut sender = Worker::start_with(
-        addr,
-        true,
-        video::Codecs(video::Codec::H264 as u8),
-        move |samples| {
-            let q = samples.unwrap();
-            Ok(Box::new(move |frame, _, _| {
-                frame.width = 1920;
-                frame.height = 1080;
-                if frame.bgra.is_empty() {
-                    frame.bgra.resize(1920 * 1080 * 4, 160);
-                    if detailed {
-                        // Fixed rows of high-contrast, text-sized strokes.
-                        let mut seed = 42u32;
-                        for y in 40..1040 {
-                            for x in 40..1880 {
-                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                                if y % 18 < 11 && x % 9 < 6 && seed >> 30 == 0 {
-                                    let i = (y * 1920 + x) * 4;
-                                    frame.bgra[i..i + 3].fill(20);
-                                }
+    let mut sender = Worker::start_with(addr, true, video::Codecs(codec as u8), move |samples| {
+        let q = samples.unwrap();
+        Ok(Box::new(move |frame, _, _| {
+            frame.width = 1920;
+            frame.height = 1080;
+            if frame.bgra.is_empty() {
+                frame.bgra.resize(1920 * 1080 * 4, 160);
+                if detailed {
+                    // Fixed rows of high-contrast, text-sized strokes.
+                    let mut seed = 42u32;
+                    for y in 40..1040 {
+                        for x in 40..1880 {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            if y % 18 < 11 && x % 9 < 6 && seed >> 30 == 0 {
+                                let i = (y * 1920 + x) * 4;
+                                frame.bgra[i..i + 3].fill(20);
                             }
                         }
                     }
                 }
-                let mut pcm = q.lock().unwrap();
-                while pcm.len() < 6000 {
-                    let a = (pcm.len() as f32 * 0.03).sin() * 0.1;
-                    pcm.extend([a, a]);
-                }
-                Ok(())
-            }))
-        },
-    );
+            }
+            let mut pcm = q.lock().unwrap();
+            while pcm.len() < 6000 {
+                let a = (pcm.len() as f32 * 0.03).sin() * 0.1;
+                pcm.extend([a, a]);
+            }
+            Ok(())
+        }))
+    });
     let started = Instant::now();
     let deadline = started + Duration::from_secs(6);
     while Instant::now() < deadline

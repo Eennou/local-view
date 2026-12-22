@@ -27,7 +27,10 @@ fn open(
                     streaming: false,
                 })
             }
-            Err(err) => failures.push(format!("{codec}: {err}")),
+            Err(err) => {
+                eprintln!("{codec} encoder unavailable: {err}");
+                failures.push(format!("{codec}: {err}"));
+            }
         }
     }
     Err(format!(
@@ -96,6 +99,7 @@ pub(super) fn run(
             State::Rejected => {
                 let old = stream.take().unwrap();
                 let size = old.format.size;
+                eprintln!("{} rejected by receiver", old.format.codec);
                 failures.push(format!("{}: receiver could not decode", old.format.codec));
                 drop(old);
                 stream = Some(open(&mut link, size, &mut remaining, &mut failures)?);
@@ -105,6 +109,10 @@ pub(super) fn run(
             State::Streaming => {
                 let active = stream.as_mut().unwrap();
                 if !active.streaming {
+                    eprintln!(
+                        "Streaming {} at {}x{}",
+                        active.format.codec, active.format.size.0, active.format.size.1
+                    );
                     active.streaming = true;
                     start = Instant::now();
                     next = 0;
@@ -193,6 +201,7 @@ pub(super) fn run(
                     link.refresh = false;
                 }
                 Err(e) => {
+                    eprintln!("{} encoder failed: {e}", active.format.codec);
                     failures.push(format!("{}: {e}", active.format.codec));
                     drop(stream.take());
                     stream = Some(open(&mut link, size, &mut remaining, &mut failures)?);
