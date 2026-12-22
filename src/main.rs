@@ -1,5 +1,4 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use gpu_video::{parameters::*, InputFrame, RawFrameRef, VideoInstance};
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
@@ -21,6 +20,7 @@ mod platform;
 mod platform;
 mod receive;
 mod rtp;
+mod video;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn destination(ip: Ipv4Addr) -> Result<SocketAddrV4> {
@@ -81,7 +81,7 @@ impl Worker {
         Some(match self.worker.take()?.join() {
             Ok(Err(e)) => e,
             Ok(Ok(())) => "Stopped".into(),
-            Err(_) => "Capture or Vulkan Video failed".into(),
+            Err(_) => "Capture or video processing failed".into(),
         })
     }
 }
@@ -100,22 +100,7 @@ fn run(
     stop: &AtomicBool,
     notify: std::sync::mpsc::Sender<&'static str>,
 ) -> Result<()> {
-    let instance = VideoInstance::new(&VideoInstanceDescriptor::default())?;
-    let adapter = instance
-        .create_adapter(&VideoAdapterDescriptor {
-            supports_encoding: true,
-            supports_decoding: false,
-        })
-        .map_err(|e| format!("Vulkan Video H.264 unavailable: {e}"))?;
-    let device = adapter.create_device(&VideoDeviceDescriptor::default())?;
-    let mut output =
-        device.encoder_output_parameters_h264_low_latency(RateControl::VariableBitrate {
-            average_bitrate: config::VIDEO_BITRATE,
-            max_bitrate: config::MAX_BITRATE,
-            virtual_buffer_size: config::VIDEO_BUFFER,
-        })?;
-    // Loss feedback handles normal recovery. Keep a periodic fallback.
-    output.idr_period = (5 * config::FPS).try_into().ok();
+    let encoder_factory = video::EncoderFactory::new()?;
     let mut mux = rtp::Mux::new(addr, samples.is_some())?;
     let mut opus = if samples.is_some() {
         Some(opus::Encoder::new(
@@ -127,7 +112,7 @@ fn run(
         None
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut video: Option<gpu_video::BytesEncoderH264> = None;
+    let mut video: Option<video::Encoder> = None;
     let mut frame = Frame::default();
     let mut size = (0, 0);
     let mut nv12 = Vec::new();
@@ -197,20 +182,9 @@ fn run(
                 old.flush()?;
             }
             let tx = tx.clone();
-            video = Some(device.create_bytes_encoder_h264(
-                EncoderParametersH264 {
-                    input_parameters: VideoParameters {
-                        width: width.try_into()?,
-                        height: height.try_into()?,
-                        target_framerate: config::FPS.into(),
-                    },
-                    output_parameters: output,
-                    max_in_flight_submissions: Some(2),
-                },
-                move |chunk| {
-                    let _ = tx.send(chunk);
-                },
-            )?);
+            video = Some(encoder_factory.create(width, height, move |chunk| {
+                let _ = tx.send(chunk);
+            })?);
             if size == (0, 0) {
                 start = Instant::now();
                 if let Some(q) = &samples {
@@ -243,18 +217,8 @@ fn run(
                 yuv::YuvStandardMatrix::Bt709,
                 yuv::YuvConversionMode::Balanced,
             )?;
-            video.as_mut().unwrap().encode(
-                &InputFrame {
-                    data: RawFrameRef {
-                        frame: &nv12,
-                        width,
-                        height,
-                    },
-                    pts: Some(now),
-                },
-                keyframe,
-            )?;
-            if keyframe {
+            let submitted = video.as_mut().unwrap().encode(&nv12, now, keyframe)?;
+            if submitted && keyframe {
                 last_keyframe = Some(Instant::now());
                 mux.refresh = false;
                 keyframe = false;

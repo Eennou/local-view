@@ -1,4 +1,8 @@
 use super::*;
+#[path = "linux/error.rs"]
+mod error;
+#[path = "linux/icon.rs"]
+mod icon;
 #[path = "portal.rs"]
 mod portal;
 use gtk::{glib, prelude::*};
@@ -235,7 +239,9 @@ fn viewer_window(pic: &gtk::Picture) -> gtk::Window {
 fn virtual_size((w, h): (u32, u32)) -> (u32, u32) {
     let (long, short) = config::MAX_VIRTUAL_DISPLAY;
     let (max_w, max_h) = if w >= h { (long, short) } else { (short, long) };
-    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
+    let scale = (max_w as f64 / w as f64)
+        .min(max_h as f64 / h as f64)
+        .min(1.0);
     let side = |n| ((n as f64 * scale).round() as u32).max(320) & !1;
     (side(w), side(h))
 }
@@ -258,20 +264,30 @@ async fn start(addr: Option<SocketAddrV4>, audio: bool, virtual_display: bool) -
         let mut remote = Some(remote);
         let mut video: Option<pw::Source<Frame>> = None;
         let mut requested = (0, 0);
-        let mut sound = samples.map(|q| pw::Source::new(-1, 0, 1, q, (0, 0))).transpose()?;
+        let mut sound = samples
+            .map(|q| pw::Source::new(-1, 0, 1, q, (0, 0)))
+            .transpose()?;
         Ok(Box::new(move |frame, viewport, _| {
             if let Some(s) = &mut sound {
                 s.poll()?;
             }
             // Wait for the first receiver reply before negotiating a new output.
             let size = if virtual_display {
-                let Some(bounds) = viewport else { return Ok(()) };
+                let Some(bounds) = viewport else {
+                    return Ok(());
+                };
                 virtual_size(bounds)
             } else {
                 (0, 0)
             };
             if let Some(fd) = remote.take() {
-                video = Some(pw::Source::new(fd.into_raw_fd(), node, 0, Frame::default(), size)?);
+                video = Some(pw::Source::new(
+                    fd.into_raw_fd(),
+                    node,
+                    0,
+                    Frame::default(),
+                    size,
+                )?);
                 requested = size;
             }
             let video = video.as_mut().unwrap();
@@ -341,6 +357,7 @@ fn show_devices(
 }
 pub fn run() -> Result<()> {
     gtk::init()?;
+    let _icon = icon::Icon::install().map_err(|e| eprintln!("Cannot load application icon: {e}"));
     init_adwaita();
     let css = gtk::CssProvider::new();
     css.load_from_data(
@@ -352,6 +369,9 @@ pub fn run() -> Result<()> {
             border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: 0;
         }
         .lv-share > menubutton > button { border-left: 1px solid alpha(currentColor,0.28); }
+        button.lv-stop { background: #c01c28; color: white; }
+        button.lv-stop:hover { background: #e01b24; }
+        button.lv-stop:active { background: #a51d2d; }
     ",
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -505,6 +525,11 @@ pub fn run() -> Result<()> {
                     b.set_visible(active || mode.is_active());
                     b.set_sensitive(true);
                     b.set_label(if active { "Stop" } else { "Start Receiving" });
+                    if active {
+                        b.add_css_class("lv-stop");
+                    } else {
+                        b.remove_css_class("lv-stop");
+                    }
                 }
                 // Keep the text in place while the revealer closes.
                 if !msg.is_empty() {
@@ -557,6 +582,9 @@ pub fn run() -> Result<()> {
                     Ok(url) => url,
                     Err(e) => {
                         refresh(false, &e.to_string());
+                        if let Some(window) = weak.upgrade() {
+                            error::show(&window, &e.to_string());
+                        }
                         return;
                     }
                 })
@@ -577,9 +605,9 @@ pub fn run() -> Result<()> {
             let weak = weak.clone();
             glib::spawn_future_local(async move {
                 let result = start(url, include_audio, extend).await;
-                if weak.upgrade().is_none() {
+                let Some(window) = weak.upgrade() else {
                     return;
-                }
+                };
                 match result {
                     Ok(stream) => {
                         *current.borrow_mut() = Some(stream);
@@ -592,7 +620,11 @@ pub fn run() -> Result<()> {
                             },
                         )
                     }
-                    Err(e) => refresh(false, &e.to_string()),
+                    Err(e) => {
+                        let message = e.to_string();
+                        refresh(false, &message);
+                        error::show(&window, &message);
+                    }
                 }
             });
         };
@@ -614,9 +646,9 @@ pub fn run() -> Result<()> {
         });
         let weak = window.downgrade();
         glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-            if weak.upgrade().is_none() {
+            let Some(window) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
-            }
+            };
             if let Some(msg) = state.borrow().as_ref().and_then(|s| s.worker.status()) {
                 update(true, msg);
             }
@@ -624,6 +656,9 @@ pub fn run() -> Result<()> {
             if let Some(msg) = end {
                 state.borrow_mut().take();
                 update(false, &msg);
+                if msg != "Stopped" {
+                    error::show(&window, &msg);
+                }
             }
             glib::ControlFlow::Continue
         });

@@ -2,13 +2,13 @@ use super::*;
 use std::net::UdpSocket;
 
 #[test]
-#[ignore = "Vulkan Video H.264 encode and decode"]
+#[ignore = "H.264 encode and decode integration test"]
 fn native_roundtrip() {
     roundtrip(false);
 }
 
 #[test]
-#[ignore = "Vulkan Video H.264 encode and decode"]
+#[ignore = "H.264 encode and decode integration test"]
 fn detailed_desktop_roundtrip() {
     roundtrip(true);
 }
