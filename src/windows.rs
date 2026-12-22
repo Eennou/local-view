@@ -22,7 +22,7 @@ use windows::{
     },
     UI::Xaml::{
         Controls::{
-            ContentControl, Control, ItemsControl, MenuFlyout, MenuFlyoutItem,
+            Control, ItemsControl, MenuFlyout, MenuFlyoutItem,
             Primitives::{ButtonBase, Selector, ToggleButton},
             SplitButton, SplitButtonClickEventArgs, TextBlock,
         },
@@ -137,10 +137,20 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
         if expected.is_some_and(|rect| rect != r) {
             return Err("Virtual display changed during setup".into());
         }
-        let w = r.right.checked_sub(r.left).filter(|&n| n > 0).ok_or("Invalid width")?;
-        let h = r.bottom.checked_sub(r.top).filter(|&n| n > 0).ok_or("Invalid height")?;
-        let bytes = (w as usize).checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(4)).filter(|&n| n <= isize::MAX as usize)
+        let w = r
+            .right
+            .checked_sub(r.left)
+            .filter(|&n| n > 0)
+            .ok_or("Invalid width")?;
+        let h = r
+            .bottom
+            .checked_sub(r.top)
+            .filter(|&n| n > 0)
+            .ok_or("Invalid height")?;
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= isize::MAX as usize)
             .ok_or("Display buffer too large")?;
         let screen = GetDC(None);
         let mut desktop = Desktop {
@@ -215,10 +225,9 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
             frame.width = w as u32;
             frame.height = h as u32;
             frame.bgra.clear();
-            frame.bgra.extend_from_slice(std::slice::from_raw_parts(
-                bits.cast::<u8>(),
-                bytes,
-            ));
+            frame
+                .bgra
+                .extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), bytes));
             Ok(())
         }))
     }
@@ -308,6 +317,7 @@ fn create_view(picture: receive::Picture, theme: ElementTheme) -> Result<View> {
             hInstance: instance,
             lpszClassName: name,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(instance, windows::core::PCWSTR(1usize as _))?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         });
@@ -508,6 +518,7 @@ pub fn run() -> Result<()> {
             hInstance: instance,
             lpszClassName: name,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(instance, windows::core::PCWSTR(1usize as _))?,
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -562,6 +573,7 @@ pub fn run() -> Result<()> {
             .GetAt(0)?
             .cast()?;
         let button: ButtonBase = root.FindName(HSTRING::from("Action"))?.cast()?;
+        let stop_button: ButtonBase = root.FindName(HSTRING::from("Stop"))?.cast()?;
         let status: TextBlock = root.FindName(HSTRING::from("Status"))?.cast()?;
         thread_local! {
             static STATE: RefCell<Option<Active>> = const { RefCell::new(None) };
@@ -575,6 +587,7 @@ pub fn run() -> Result<()> {
             let monitor = monitor.clone();
             let share = share.clone();
             let button = button.clone();
+            let stop_button = stop_button.clone();
             let status = status.clone();
             let send = send.clone();
             move |active: bool, msg: &str| -> windows::core::Result<()> {
@@ -583,7 +596,8 @@ pub fn run() -> Result<()> {
                 visible(&monitor, !rx)?;
                 monitor.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&share, !rx && !active)?;
-                visible(&button, rx || active)?;
+                visible(&button, rx && !active)?;
+                visible(&stop_button, active)?;
                 selector.cast::<Control>()?.SetIsEnabled(
                     !active && !rx && RECEIVERS.with_borrow(|list| !list.is_empty()),
                 )?;
@@ -593,13 +607,6 @@ pub fn run() -> Result<()> {
                 send.cast::<Control>()?.SetIsEnabled(!active)?;
                 receive.cast::<Control>()?.SetIsEnabled(!active)?;
                 hint.SetText(HSTRING::from(discovery::hint(rx)))?;
-                let label = TextBlock::new()?;
-                label.SetText(HSTRING::from(if active {
-                    "Stop"
-                } else {
-                    "Start Receiving"
-                }))?;
-                button.cast::<ContentControl>()?.SetContent(&label)?;
                 visible(&status, !msg.is_empty())?;
                 status.SetText(HSTRING::from(msg))
             }
@@ -657,7 +664,9 @@ pub fn run() -> Result<()> {
         )?;
         let audible = perform.clone();
         let sound_click = with_audio.Click(RoutedEventHandler::new(move |_, _| audible(true)))?;
-        let token = button.Click(RoutedEventHandler::new(move |_, _| perform(false)))?;
+        let start = perform.clone();
+        let token = button.Click(RoutedEventHandler::new(move |_, _| start(false)))?;
+        let stop_token = stop_button.Click(RoutedEventHandler::new(move |_, _| perform(false)))?;
         host.SetContent(&root)?;
         theme_caption(hwnd, root.ActualTheme()?);
         let theme_token = root.ActualThemeChanged(TypedEventHandler::<
@@ -729,6 +738,7 @@ pub fn run() -> Result<()> {
         share.RemoveClick(share_click)?;
         with_audio.RemoveClick(sound_click)?;
         button.RemoveClick(token)?;
+        stop_button.RemoveClick(stop_token)?;
         host.Close()?;
         Ok(())
     }

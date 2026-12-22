@@ -1,5 +1,6 @@
 use super::*;
-use gpu_video::{EncodedInputChunk, OutputFrame, RawFrameData};
+#[path = "receive/video.rs"]
+mod video_worker;
 use std::net::UdpSocket;
 
 use fast_image_resize::{
@@ -129,60 +130,8 @@ pub(super) fn receive<P>(
     stop: &AtomicBool,
     play: impl Fn(Samples) -> Result<P>,
 ) -> Result<()> {
-    let instance = VideoInstance::new(&VideoInstanceDescriptor::default())?;
-    let adapter = instance.create_adapter(&VideoAdapterDescriptor {
-        supports_decoding: true,
-        supports_encoding: false,
-    })?;
-    let device = adapter.create_device(&VideoDeviceDescriptor::default())?;
-    let mut resizer = Resizer::new();
     let viewport = picture.clone();
-    let mut decoder = device.create_bytes_decoder_h264(
-        DecoderParameters::default(),
-        move |out: OutputFrame<RawFrameData>| {
-            let RawFrameData {
-                width,
-                height,
-                frame,
-            } = out.data;
-            let n = width as usize * height as usize;
-            if n > 8192 * 4320 || frame.len() < n + n / 2 {
-                return;
-            }
-            let (y_plane, uv_plane) = frame.split_at(n);
-            let image = yuv::YuvBiPlanarImage {
-                width,
-                height,
-                y_stride: width,
-                uv_stride: width,
-                y_plane,
-                uv_plane,
-            };
-            let mut bgra = vec![0; n * 4];
-            if yuv::yuv_nv12_to_bgra(
-                &image,
-                &mut bgra,
-                width * 4,
-                yuv::YuvRange::Limited,
-                yuv::YuvStandardMatrix::Bt709,
-                yuv::YuvConversionMode::Balanced,
-            )
-            .is_ok()
-            {
-                let bounds = picture.lock().unwrap().bounds;
-                let frame = shrink(
-                    &mut resizer,
-                    Frame {
-                        width,
-                        height,
-                        bgra,
-                    },
-                    bounds,
-                );
-                picture.lock().unwrap().publish(frame);
-            }
-        },
-    )?;
+    let decoder = video_worker::Decoder::new(picture)?;
     let mut audio = opus::Decoder::new(config::AUDIO_RATE, opus::Channels::Stereo)?;
     let samples = Samples::default();
     let mut playback = None;
@@ -205,6 +154,7 @@ pub(super) fn receive<P>(
         None
     };
     while !stop.load(Ordering::Acquire) {
+        decoder.check()?;
         if source.is_some() && last.elapsed() >= IDLE {
             source = None;
             continuity = Continuity::default();
@@ -303,10 +253,12 @@ pub(super) fn receive<P>(
                         synced = true;
                     }
                     if synced && !video.is_empty() {
-                        decoder.decode(EncodedInputChunk {
-                            data: &video,
-                            pts: None,
-                        })?;
+                        if !decoder.submit(&video)? {
+                            synced = false;
+                            if continuity.request(last) {
+                                let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);
+                            }
+                        }
                     } else if !synced && !video.is_empty() && continuity.request(last) {
                         // Retry lost feedback, including when we joined mid-GOP.
                         let _ = socket.send_to(&rtp::signal(rtp::REFRESH, id.1), from);

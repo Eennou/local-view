@@ -22,7 +22,7 @@ Don't even think about using it on non-local or hostile networks. Well, I don't 
 
 ## Requirements
 
-The sender needs Vulkan Video H.264 encoding and the receiver needs H.264 decoding. Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback.
+Windows uses hardware H.264 encoding through Media Foundation and hardware decoding through Direct3D 11/DXVA. Windows N editions may need the Media Feature Pack. Linux uses VA-API and needs `libva`, `libva-drm`, and a compatible driver. The GPU and driver must support H.264 encoding on the sender and decoding on the receiver. Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback.
 
 ## ~~Requirements~~ Recommendations
 Use the same version on both computers, not yet implemented version checking.
@@ -37,9 +37,11 @@ On Ubuntu 24.04 with PipeWire and a working ScreenCast portal, install the build
 
 (Ubuntu just as usual example, *i use arch btw*, but i don't remember which garbage i already installed, so i just tested & built it on fresh wsl)
 ```sh
-sudo apt install build-essential cmake pkg-config libgtk-4-dev libpipewire-0.3-dev libvulkan1
+sudo apt install build-essential cmake pkg-config libgtk-4-dev libpipewire-0.3-dev libva2 libva-drm2
 ```
 
 Run `cargo run --release` from the project directory.
+
+For a Linux application menu entry, install `local-view` in a directory on your `PATH`, copy `assets/io.localview.App.desktop` to `~/.local/share/applications/`, and copy `assets/icons/linux.png` to `~/.local/share/icons/hicolor/512x512/apps/io.localview.App.png`. Desktop shells use the installed icon for the application launcher and taskbar.
 
 Ports, timeouts and video settings are in [config.rs](src/config.rs).

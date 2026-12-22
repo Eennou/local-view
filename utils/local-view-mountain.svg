@@ -1,0 +1,414 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="local-view-icon" width="128" height="128" viewBox="0 0 128 128">
+    <style>
+        /* Geometry is defined only here, per panel. */
+        svg.local-view-icon {
+            --ssaa: 2;
+            /* border-radius: 25%; */
+            /* corner-shape: squircle; */
+            width: calc(256px * var(--ssaa));
+            height: calc(256px * var(--ssaa));
+            transform: scale(calc(1 / var(--ssaa)));
+            transform-origin: top left;
+            will-change: transform;
+            display: block;
+            overflow: hidden;
+            --int-x: 64px;
+            --int-y: 64px;
+            --off-x: 9px;
+            --off-y: 12px;
+            --scr-w: 88px;
+            --scr-h: 64px;
+            --pan-ax: calc(var(--int-x) - var(--off-x) - var(--scr-w) / 2);
+            --pan-ay: calc(var(--int-y) - var(--off-y) - var(--scr-h) / 2);
+            --pan-bx: calc(var(--int-x) + var(--off-x) - var(--scr-w) / 2);
+            --pan-by: calc(var(--int-y) + var(--off-y) - var(--scr-h) / 2);
+            --cur-x: 56px;
+            --cur-y: 36px;
+            --w: var(--scr-w);
+            --h: var(--scr-h);
+        }
+        .panel-a {
+            /* --x: 16px;
+            --y: 16px; */
+            --x: calc(var(--int-x) - var(--off-x) - var(--scr-w) / 2);
+            --y: calc(var(--int-y) - var(--off-y) - var(--scr-h) / 2);
+            /* --w: 88px;
+            --h: 64px; */
+            /* --radius: 48px;
+            --bevel: 48px; */
+            --radius: 11px;
+            --bevel: 8px;
+            --refraction: 0; /* 0–32, original strength = 8 */
+        }
+
+        .panel-b {
+            /* --x: 32px;
+            --y: 48px; */
+            --x: calc(var(--int-x) + var(--off-x) - var(--scr-w) / 2);
+            --y: calc(var(--int-y) + var(--off-y) - var(--scr-h) / 2);
+            /* --w: 88px;
+            --h: 64px; */
+            --radius: 11px;
+            --bevel: 16px;
+            --refraction: 12; /* 0–32, original strength = 8 */
+        }
+
+        .shape {
+            x: var(--x);
+            y: var(--y);
+            width: var(--w);
+            height: var(--h);
+            rx: var(--radius);
+            ry: var(--radius);
+        }
+
+        .height {
+            x: calc(var(--x) + var(--bevel)*.4);
+            y: calc(var(--y) + var(--bevel)*.4);
+            width: calc(var(--w) - var(--bevel)*.8);
+            height: calc(var(--h) - var(--bevel)*.8);
+            rx: max(0px, calc(var(--radius) - var(--bevel)*.4));
+            ry: max(0px, calc(var(--radius) - var(--bevel)*.4));
+            filter: blur(calc(var(--bevel)*.45));
+            opacity: clamp(0, calc(var(--refraction) / 32), 1);
+            /* filter: blur(calc(var(--bevel)*.35)); */
+        }
+
+        /* Desktop window: position relative to the upper-left of each screen. */
+        svg.local-view-icon {
+            --win-x: 7px;
+            --win-y: 14px;
+            --win-w: 42px;
+            --win-h: 38px;
+            --win-radius: 5px;
+            --win-padding: 3px;
+            --win-gap: 2.5px;
+            --win-header-h: 7px;
+            --win-line: 2px;
+            --win-dot-r: 1.55px;
+            --win-image-fraction: .44;
+            --win-shadow-y: 1.4px;
+            --win-shadow-blur: 2px;
+
+            /* Light theme */
+            --win-bg: #f3f6fa;
+            --win-outline: #ffffffa6;
+            --win-ink: #9bacbf;
+            --win-header-bg: #e2e8ef;
+            --win-image: #a7b9cc;
+            --win-close: #ec625b;
+            --win-shadow: #14274355;
+
+            /* Dark theme — uncomment to override the light palette. */
+            /* --win-bg: #252b35;
+            --win-outline: #444f5b;
+            --win-ink: #acbacd;
+            --win-header-bg: #363e4b;
+            --win-image: #536477;
+            --win-close: #f06660;
+            --win-shadow: #10152088; */
+           
+        }
+        .desktop-window {
+            --body-y: calc(var(--win-header-h) + var(--win-padding));
+            --body-h: calc(var(--win-h) - var(--body-y) - var(--win-padding));
+            --body-w: calc(var(--win-w) - 2 * var(--win-padding));
+            --image-w: calc((var(--body-w) - var(--win-gap)) * var(--win-image-fraction));
+            --text-x: calc(var(--win-padding) + var(--image-w) + var(--win-gap));
+            --text-w: calc(var(--body-w) - var(--image-w) - var(--win-gap));
+            --inner-radius: max(0px, calc(var(--win-radius) - var(--win-padding)));
+            transform: translate(calc(var(--pan-ax) + var(--win-x)), calc(var(--pan-ay) + var(--win-y)));
+        }
+        .window-card {
+            filter: drop-shadow(0 var(--win-shadow-y) var(--win-shadow-blur) var(--win-shadow));
+        }
+        .window-surface {
+            width: var(--win-w);
+            height: var(--win-h);
+            rx: var(--win-radius);
+            ry: var(--win-radius);
+            fill: var(--win-bg);
+        }
+        .window-outline {
+            x: .3px;
+            y: .3px;
+            width: calc(var(--win-w) - .6px);
+            height: calc(var(--win-h) - .6px);
+            rx: max(0px, calc(var(--win-radius) - .3px));
+            ry: max(0px, calc(var(--win-radius) - .3px));
+            fill: none;
+            stroke: var(--win-outline);
+            stroke-width: 2px;
+        }
+        .window-title, .window-row {
+            height: var(--win-line);
+            rx: calc(var(--win-line) / 2);
+            ry: calc(var(--win-line) / 2);
+            fill: var(--win-ink);
+        }
+        .window-title {
+            x: var(--win-padding);
+            y: var(--win-padding);
+            width: calc((var(--body-w) - 2 * var(--win-dot-r) - var(--win-gap)) * .78);
+        }
+        .window-close {
+            cx: calc(var(--win-w) - var(--win-padding) - var(--win-dot-r));
+            cy: calc(var(--win-padding) + var(--win-dot-r));
+            r: var(--win-dot-r);
+            fill: var(--win-close);
+        }
+        .window-header {
+            width: var(--win-w);
+            height: var(--win-header-h);
+            fill: var(--win-header-bg);
+        }
+        .window-image {
+            x: var(--win-padding);
+            y: var(--body-y);
+            width: var(--image-w);
+            height: calc(var(--body-h) - 2 * (var(--body-h) - var(--win-line)) / 5);
+            rx: var(--inner-radius);
+            ry: var(--inner-radius);
+            fill: var(--win-image);
+        }
+        .window-row {
+            x: var(--text-x);
+            y: calc(var(--body-y) + var(--row) * (var(--body-h) - var(--win-line)) / 5);
+            width: var(--text-w);
+        }
+        .window-row.full {
+            x: var(--win-padding);
+            width: var(--body-w);
+        }
+    </style>
+    <defs>
+        <clipPath id="desktop-window-clip" clipPathUnits="userSpaceOnUse">
+            <rect class="window-surface"/>
+        </clipPath>
+        <!-- Exponent-5 superellipse, approximated with eight cubic Bezier segments. -->
+        <clipPath id="icon-clip" clipPathUnits="userSpaceOnUse">
+            <path d="M128 64 C128 94.798 128 110.683 119.715 119.715 C110.683 128 94.798 128 64 128 C33.202 128 17.317 128 8.285 119.715 C0 110.683 0 94.798 0 64 C0 33.202 0 17.317 8.285 8.285 C17.317 0 33.202 0 64 0 C94.798 0 110.683 0 119.715 8.285 C128 17.317 128 33.202 128 64 Z"/>
+        </clipPath>
+        <filter id="glass" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="256"
+            height="128" color-interpolation-filters="sRGB">
+            <!-- Left half: backdrop. Right half: blurred height silhouette. -->
+            <feOffset in="SourceAlpha" dx="-128"
+                x="0" y="0" width="128" height="128"
+                result="height-source"/>
+            <!-- Turn the CSS-blurred silhouette into an opaque grayscale height field. -->
+            <feColorMatrix in="height-source" type="matrix" values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"
+                result="height" />
+            <!-- Central differences approximate the surface slope. -->
+            <feOffset in="height" dx="-4" result="left" />
+            <feOffset in="height" dx="4" result="right" />
+            <feColorMatrix in="right" type="matrix" values="-1 0 0 0 1  0 -1 0 0 1  0 0 -1 0 1  0 0 0 0 1"
+                result="inverse-right" />
+            <feComposite in="left" in2="inverse-right" operator="arithmetic" k2=".5" k3=".5" result="raw-gx" />
+            <feComponentTransfer in="raw-gx" result="gx">
+                <feFuncR type="linear" slope="2" intercept="-.5" />
+                <feFuncG type="linear" slope="2" intercept="-.5" />
+            </feComponentTransfer>
+            <feOffset in="height" dy="-4" result="up" />
+            <feOffset in="height" dy="4" result="down" />
+            <feColorMatrix in="down" type="matrix" values="-1 0 0 0 1  0 -1 0 0 1  0 0 -1 0 1  0 0 0 0 1"
+                result="inverse-down" />
+            <feComposite in="up" in2="inverse-down" operator="arithmetic" k2=".5" k3=".5" result="raw-gy" />
+            <feComponentTransfer in="raw-gy" result="gy">
+                <feFuncR type="linear" slope="2" intercept="-.5" />
+                <feFuncG type="linear" slope="2" intercept="-.5" />
+            </feComponentTransfer>
+            <feColorMatrix in="gx" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="r" />
+            <feColorMatrix in="gy" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="g" />
+            <feComposite in="r" in2="g" operator="arithmetic" k2="1" k3="1" result="map" />
+            <!-- Fixed maximum displacement; each panel scales its height-field alpha. -->
+            <feGaussianBlur
+                in="map"
+                stdDeviation="2"
+                result="smooth-map"/>
+            <feGaussianBlur in="SourceGraphic" stdDeviation=".02"
+                x="0" y="0" width="128" height="128"
+                result="prefiltered"/>
+            <feDisplacementMap in="prefiltered" in2="smooth-map" scale="32" xChannelSelector="R" yChannelSelector="G" result="refracted" />
+            
+            <feGaussianBlur in="refracted" stdDeviation=".02"
+                result="antialiased"/>
+            <!-- <feColorMatrix in="height" type="matrix"
+                values="0 0 0 0 0
+                        0 0 0 0 0
+                        0 0 0 0 0
+                        1 0 0 0 0"
+                result="height-alpha"/>
+
+            <feComponentTransfer in="height-alpha" result="rim-alpha">
+                <feFuncA type="table"
+                    tableValues="1 1 1 1 1 1 1 1 .85 .35 0"/>
+            </feComponentTransfer>
+
+            <feComposite in="antialiased" in2="rim-alpha" operator="in"/> -->
+        </filter>
+        <pattern id="grid" width="4" height="4" patternUnits="userSpaceOnUse">
+            <path d="M20 0H0V20" fill="none" stroke="#000" stroke-opacity=".22" stroke-width=".7" />
+        </pattern>
+        <clipPath id="clip-a" class="panel-a">
+            <rect class="shape" />
+        </clipPath>
+        <clipPath id="clip-b" class="panel-b">
+            <rect class="shape" />
+        </clipPath>
+        <g id="scene">
+            <g clip-path="url(#clip-a)">
+                <g style="transform: translate(var(--pan-ax), var(--pan-ay))">
+                    <defs>
+                    <linearGradient id="m-sky" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#55558f"/><stop offset="1" stop-color="#e6b9b2"/></linearGradient>
+                    <linearGradient id="m-back" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#b4aecf"/><stop offset="1" stop-color="#7d7ca6"/></linearGradient>
+                    <linearGradient id="m-right" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#9ba6c4"/><stop offset="1" stop-color="#5e759a"/></linearGradient>
+                    <linearGradient id="m-main" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#778bc3"/><stop offset="1" stop-color="#405182"/></linearGradient>
+                    <linearGradient id="m-snow" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#fff5e8"/><stop offset="1" stop-color="#e7e4f0"/></linearGradient>
+                    <linearGradient id="m-snow-dark" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#d3d9ee"/><stop offset="1" stop-color="#a7b6dc"/></linearGradient>
+                    <linearGradient id="m-middle" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#6988a3"/><stop offset="1" stop-color="#3d5d83"/></linearGradient>
+                    <linearGradient id="m-meadow" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#a6c2a2"/><stop offset="1" stop-color="#558b83"/></linearGradient>
+                    <linearGradient id="m-front" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#4b878a"/><stop offset="1" stop-color="#28465f"/></linearGradient>
+                    <radialGradient id="m-sky-light" cx=".22" cy=".73" r=".75"><stop stop-color="#e4f9ff" stop-opacity=".38"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+                    <path id="m-left" d="M-6 44 C3 36 10 24 16 19 Q18 17 20 19 C29 27 36 38 44 45 L48 65 H-6Z"/>
+                    <path id="m-right-shape" d="M60 42 C66 34 74 24 80 20 Q82 18 84 20 L96 32 V65 H60Z"/>
+                    <path id="m-main-shape" d="M8 53 C23 42 37 21 47 12 Q50 9 53 12 C65 23 73 36 93 47 V65 H8Z"/>
+                    <clipPath id="m-left-clip"><use href="#m-left"/></clipPath>
+                    <clipPath id="m-right-clip"><use href="#m-right-shape"/></clipPath>
+                    <clipPath id="m-main-clip"><use href="#m-main-shape"/></clipPath>
+                    <clipPath id="m-art-clip"><rect width="88" height="64"/></clipPath>
+                    <filter id="m-layer" x="-30%" y="-45%" width="165%" height="190%" color-interpolation-filters="sRGB">
+                      <feGaussianBlur in="SourceAlpha" stdDeviation="1.85" result="blur"/>
+                      <feOffset in="blur" dx=".35" dy="2" result="shadow-offset"/>
+                      <feFlood flood-color="#152c49" flood-opacity=".43" result="shadow-color"/>
+                      <feComposite in="shadow-color" in2="shadow-offset" operator="in" result="shadow"/>
+                      <feOffset in="SourceAlpha" dx=".25" dy=".8" result="shift"/>
+                      <feComposite in="SourceAlpha" in2="shift" operator="out" result="edge"/>
+                      <feFlood flood-color="#f3ffff" flood-opacity=".32" result="light"/>
+                      <feComposite in="light" in2="edge" operator="in" result="highlight"/>
+                      <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/><feMergeNode in="highlight"/></feMerge>
+                    </filter>
+                    <filter id="m-snow-shadow" x="-30%" y="-45%" width="160%" height="200%" color-interpolation-filters="sRGB">
+                     <feDropShadow dx=".1" dy="1" stdDeviation=".85" flood-color="#173956" flood-opacity=".32"/>
+                    </filter>
+                    </defs>
+                    <g clip-path="url(#m-art-clip)">
+                    <rect width="88" height="64" fill="url(#m-sky)"/>
+                    <rect width="88" height="64" fill="url(#m-sky-light)"/>
+                    <g filter="url(#m-layer)">
+                     <use href="#m-left" fill="url(#m-back)"/>
+                     <g clip-path="url(#m-left-clip)">
+                      <path d="M18 15 H47 V65 H0 C8 44 16 32 18 15Z" fill="#7d7ca6" opacity=".55"/>
+                      <path d="M-6 14 H44 V29 Q28 32 19 29 Q13 27 6 31 L-6 32Z" fill="url(#m-snow)" filter="url(#m-snow-shadow)"/>
+                     </g>
+                    </g>
+                    <g filter="url(#m-layer)">
+                     <use href="#m-right-shape" fill="url(#m-right)"/>
+                     <g clip-path="url(#m-right-clip)">
+                      <path d="M60 14 H97 V31 Q87 33 81 29 Q75 28 69 31 L60 30Z" fill="url(#m-snow-dark)" filter="url(#m-snow-shadow)"/>
+                     </g>
+                    </g>
+                    <g filter="url(#m-layer)">
+                     <use href="#m-main-shape" fill="url(#m-main)"/>
+                     <g clip-path="url(#m-main-clip)">
+                      <path d="M50 8 H96 V66 H26 C39 49 48 29 50 8Z" fill="#405182"/>
+                      <g filter="url(#m-snow-shadow)">
+                       <path d="M8 5 H94 V29 C76 32 67 34 59 29 Q55 26 51 30 C45 36 39 36 34 31 Q30 28 24 32 L8 35Z" fill="url(#m-snow)"/>
+                       <path d="M50 8 H96 V29 C76 32 67 34 59 29 Q55 26 51 30 Q48 33 45 34 C48 24 50 16 50 8Z" fill="url(#m-snow-dark)"/>
+                      </g>
+                     </g>
+                    </g>
+                    <path d="M-4 49 C15 39 28 42 43 47 C58 52 77 41 92 43 V65 H-4Z" fill="url(#m-middle)" filter="url(#m-layer)"/>
+                    <path d="M-4 57 C20 55 38 49 54 44 C68 40 79 40 92 45 V65 H-4Z" fill="url(#m-meadow)" filter="url(#m-layer)"/>
+                    <path d="M-4 55 C18 48 34 54 52 57 C69 59 79 52 92 51 V65 H-4Z" fill="url(#m-front)" filter="url(#m-layer)"/>
+                    </g>
+                </g>
+            </g>
+            <g id="desktop-window" clip-path="url(#clip-a)">
+                <g class="desktop-window">
+                    <g class="window-card">
+                        <rect class="window-surface"/>
+                        <rect class="window-header" clip-path="url(#desktop-window-clip)"/>
+                        <rect class="window-outline"/>
+                        <rect class="window-title"/>
+                        <circle class="window-close"/>
+                        <rect class="window-image"/>
+                        <rect class="window-row" style="--row: 0"/>
+                        <rect class="window-row" style="--row: 1"/>
+                        <rect class="window-row" style="--row: 2"/>
+                        <rect class="window-row" style="--row: 3"/>
+                        <rect class="window-row full" style="--row: 4"/>
+                        <rect class="window-row full" style="--row: 5"/>
+                    </g>
+                </g>
+            </g>
+            <path style="transform: translate(calc(var(--pan-ax) + var(--cur-x)), calc(var(--pan-ay) + var(--cur-y))) scale(1.0)" d="M0 0 l12 12 h-7 l-5 4 Z" stroke="#fff" stroke-width="1.5" stroke-linejoin="round" />
+            <!-- <rect width="128" height="128" fill="url(#grid)" /> -->
+            <!-- <circle cx="590" cy="320" r="140" fill="#83c9b8" /> -->
+            <!-- <circle cx="600" cy="110" r="75" fill="#ca9ec6" /> -->
+            <!-- <g fill="white" font-family="Arial,sans-serif" font-weight="bold">
+                <text x="5" y="36" font-size="18">REFRACTION</text>
+            </g> -->
+        </g>
+        <g id="scene2">
+            <use href="#scene"/>
+            <g class="panel-a">
+                <rect class="shape" fill="#10182b" opacity=".24" style="filter:blur(8px);transform:translateY(5px)" />
+                <g clip-path="url(#clip-a)">
+                    <g filter="url(#glass)">
+                        <use href="#scene"/>
+                        <g transform="translate(128 0)">
+                            <rect class="height" fill="white" />
+                        </g>
+                    </g>
+                    <rect class="shape" fill="url(#shine)" />
+                </g>
+                <rect class="shape" fill="none" stroke="url(#rim)" clip-path="url(#clip-a)" style="filter: blur(0.1px)" stroke-width="2.0" />
+                <!-- <rect width="100" height="100" fill="red" /> -->
+            </g>
+        </g>
+        <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="#152b49" />
+            <stop offset=".55" stop-color="#366d87" />
+            <stop offset="1" stop-color="#44365c" />
+        </linearGradient>
+        <linearGradient id="w-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop stop-color="#eee" />
+            <stop offset=".4" stop-color="#ccc" />
+            <stop offset="1" stop-color="#aaa" />
+        </linearGradient>
+        <linearGradient id="shine" x1="0" y1="0" x2=".8" y2="1">
+            <stop stop-color="white" stop-opacity=".3" />
+            <stop offset=".4" stop-color="white" stop-opacity=".015" />
+            <stop offset=".8" stop-color="white" stop-opacity=".015" />
+            <stop offset="1" stop-color="white" stop-opacity=".12" />
+        </linearGradient>
+        <linearGradient id="rim" x1="0" y1="0" x2=".9" y2="1">
+            <stop stop-color="white" stop-opacity=".8" />
+            <stop offset=".25" stop-color="white" stop-opacity=".2" />
+            <stop offset=".7" stop-color="white" stop-opacity=".12" />
+            <stop offset="1" stop-color="white" stop-opacity=".5" />
+        </linearGradient>
+    </defs>
+    <g clip-path="url(#icon-clip)">
+        <rect width="128" height="128" fill="white" style="opacity:calc(is-linux + is-macos)" />
+        <use href="#scene2"/>
+        <!-- Same filter, different scene and geometry. -->
+        <g class="panel-b">
+            <rect class="shape" fill="#10182b" opacity=".24" style="filter:blur(8px);transform:translateY(5px)" />
+            <g clip-path="url(#clip-b)">
+                <g filter="url(#glass)">
+                    <use href="#scene2"/>
+                    <g transform="translate(128 0)">
+                        <rect class="height" fill="white" />
+                    </g>
+                </g>
+                <path style="transform: translate(calc(var(--pan-bx) + var(--cur-x)), calc(var(--pan-by) + var(--cur-y))) scale(1.0)" d="M0 0 l12 12 h-7 l-5 4 Z" stroke="#fff" stroke-width="1.5" stroke-linejoin="round" />
+                <rect class="shape" fill="url(#shine)" />
+                <rect class="shape" fill="#fff3" />
+            </g>
+            <rect class="shape" fill="none" stroke="url(#rim)" clip-path="url(#clip-b)" style="filter: blur(0.1px)" stroke-width="2" />
+        </g>
+        <!-- <rect rx="10" x="16" y="16" width="96" height="96" fill="none" stroke="red" stroke-width="2"
+            stroke-linejoin="round" /> -->
+    </g>
+</svg>

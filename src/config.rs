@@ -32,8 +32,6 @@ pub const DRIVER_UNPACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const FPS: u32 = 30;
 pub const VIDEO_BITRATE: u64 = 6_000_000;
-pub const MAX_BITRATE: u64 = 10_000_000;
-pub const VIDEO_BUFFER: Duration = Duration::from_millis(300);
 pub const VIDEO_TICKS: u64 = 90_000 / FPS as u64;
 
 // Opus stereo, 20 ms per packet. PipeWire uses the same rate in pipewire.c.

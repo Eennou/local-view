@@ -71,5 +71,6 @@
       </SplitButton.Flyout>
     </SplitButton>
     <Button Name="Action" Margin="0,8,0,0" HorizontalAlignment="Stretch" Content="Start Receiving" Visibility="Collapsed"/>
+    <Button Name="Stop" Margin="0,8,0,0" HorizontalAlignment="Stretch" Content="Stop" Background="#C42B1C" Foreground="White" Visibility="Collapsed"/>
   </StackPanel>
 </Grid>

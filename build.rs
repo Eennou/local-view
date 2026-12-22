@@ -15,39 +15,45 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=assets/icons/windows.ico");
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         driver();
     }
-    if std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let icon = std::fs::canonicalize("assets/icons/windows.ico").unwrap();
+    let icon = icon.to_string_lossy().replace('\\', "/");
+    let icon = icon.strip_prefix("//?/").unwrap_or(&icon);
+    let rc = out.join("app.rc");
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc";
+    let obj = out.join(if msvc { "app.res" } else { "app.o" });
+    let manifest = if msvc { "" } else { "1 24 \"app.manifest\"\n" };
+    std::fs::write(&rc, format!("1 ICON \"{icon}\"\n{manifest}")).unwrap();
+    if msvc {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:app.manifest");
+        let target = std::env::var("TARGET").unwrap();
+        let mut compiler = cc::windows_registry::find_tool(&target, "rc.exe")
+            .map(|tool| tool.to_command())
+            .unwrap_or_else(|| std::process::Command::new("rc.exe"));
+        assert!(compiler
+            .arg("/nologo")
+            .arg(format!("/fo{}", obj.display()))
+            .arg(&rc)
+            .status()
+            .unwrap()
+            .success());
     } else {
         println!("cargo:rustc-link-arg=-lmingw32");
         println!("cargo:rustc-link-arg=-static");
-        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        // vk-mem links libstdc++. Prefer the static archive over MinGW's import library.
-        let gcc = std::process::Command::new("g++")
-            .arg("-print-file-name=libstdc++.a")
-            .output()
-            .unwrap();
-        std::fs::copy(
-            String::from_utf8(gcc.stdout).unwrap().trim(),
-            out.join("libstdc++.a"),
-        )
-        .unwrap();
-        println!("cargo:rustc-link-search=native={}", out.display());
-        let rc = out.join("app.rc");
-        let obj = out.join("app.o");
-        std::fs::write(&rc, "1 24 \"app.manifest\"\n").unwrap();
         assert!(std::process::Command::new("windres")
             .arg(rc)
             .arg(&obj)
             .status()
             .unwrap()
             .success());
-        println!("cargo:rustc-link-arg={}", obj.display());
     }
+    println!("cargo:rustc-link-arg={}", obj.display());
 }
 
 fn driver() {
@@ -80,5 +86,8 @@ fn driver() {
             } finally { $zip.Dispose() }
         "#])
         .status().expect("Windows PowerShell is required to fetch Virtual Display Driver");
-    assert!(status.success(), "Failed to fetch Virtual Display Driver from {url}");
+    assert!(
+        status.success(),
+        "Failed to fetch Virtual Display Driver from {url}"
+    );
 }

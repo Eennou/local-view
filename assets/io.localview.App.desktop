@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Local View
+Exec=local-view
+Icon=io.localview.App
+Categories=Network;Utility;
+StartupWMClass=io.localview.App
