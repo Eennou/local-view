@@ -17,6 +17,7 @@ struct Input {
     nv12: Vec<u8>,
     pts: u64,
     key: bool,
+    bitrate: u32,
 }
 pub struct Sender {
     input: Option<mpsc::SyncSender<Input>>,
@@ -40,11 +41,12 @@ impl Sender {
         }
         Ok(sender)
     }
-    pub fn submit(&mut self, nv12: &[u8], pts: u64, key: bool) -> Result<bool> {
+    pub fn submit(&mut self, nv12: &[u8], pts: u64, key: bool, bitrate: u32) -> Result<bool> {
         match self.input.as_ref().unwrap().try_send(Input {
             nv12: nv12.to_vec(),
             pts,
             key,
+            bitrate,
         }) {
             Ok(()) => Ok(true),
             Err(mpsc::TrySendError::Full(_)) => Ok(false),
@@ -105,6 +107,7 @@ fn encode(
             let Ok(frame) = frames.recv() else {
                 return Ok(());
             };
+            vk.set_bitrate(frame.bitrate)?;
             match vk
                 .encode(&frame.nv12, frame.pts, frame.key)
                 .and_then(|packet| output(packet, false))

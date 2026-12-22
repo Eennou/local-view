@@ -42,6 +42,8 @@ These are runtime candidates for progressive 8-bit 4:2:0 video (NV12). Only the 
 
 Protocol v3 uses a private UDP format. Each video frame carries an Annex B access unit for H.264/H.265 or a low-overhead AV1 temporal unit. Opus packets have their own sequence numbers. Each reconnect or resolution change negotiates a fresh stream. After video loss or decoder queue overflow, playback resumes at a keyframe with its configuration headers.
 
+Video fragments can arrive out of order within the current frame. The sender spreads large frames over short bursts. A keyframe request reduces the Vulkan encoder's bitrate, with gradual recovery after quiet periods; platform fallback encoders retain their configured bitrate. Audio runs on a separate sender thread, starts after a short buffer, and uses Opus in-band FEC and concealment when packets are missing. Video does not currently have forward error correction or a timed cross-frame reordering window.
+
 ## Build
 
 Install stable Rust, CMake and a C++ toolchain. On Windows use MSVC(don't you dare install it) with the Windows SDK or MinGW-w64 with GCC, G++, windres and mingw32-make.

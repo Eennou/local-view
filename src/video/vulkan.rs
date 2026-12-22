@@ -28,6 +28,7 @@ pub struct Encoder {
     encoder: pixelforge::Encoder,
     uploader: YuvUploader,
     size: (u32, u32),
+    bitrate: u32,
 }
 
 impl Encoder {
@@ -54,7 +55,17 @@ impl Encoder {
             encoder,
             uploader,
             size: format.size,
+            bitrate: config::VIDEO_BITRATE.try_into()?,
         })
+    }
+
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        if bitrate != self.bitrate {
+            self.encoder
+                .set_rate_control(RateControl::Cbr { bitrate })?;
+            self.bitrate = bitrate;
+        }
+        Ok(())
     }
 
     pub fn encode(&mut self, frame: &[u8], _pts: u64, key: bool) -> Result<Vec<u8>> {
@@ -206,6 +217,9 @@ fn hardware_roundtrip() {
         let frame = vec![128; 2560 * 1440 * 3 / 2];
         let mut decoded = 0;
         for i in 0..15 {
+            if i == 5 {
+                encoder.set_bitrate(3_000_000).unwrap();
+            }
             let key = i % 5 == 0;
             let mut data = encoder.encode(&frame, i * 3000, key).unwrap();
             assert!(headers.prepare(codec, &mut data).unwrap());

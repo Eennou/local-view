@@ -188,14 +188,25 @@ pub(super) fn receive<P>(
         } else if &b[..4] == wire::AUDIO {
             if let (wire::media::Part::Complete(bytes), _) = active.audio.push(b) {
                 let mut pcm = [0.; config::AUDIO_SAMPLES];
-                if let Ok(count) = audio.decode_float(&bytes, &mut pcm, false) {
-                    if playback.is_none() {
-                        playback = Some(play(samples.clone())?);
+                let missing = active.audio.missing().min(3);
+                for index in 0..missing {
+                    // The following packet may carry FEC for its immediate predecessor.
+                    let fec = index + 1 == missing;
+                    let input = if fec { bytes.as_slice() } else { &[] };
+                    if let Ok(count) = audio.decode_float(input, &mut pcm, fec) {
+                        samples.lock().unwrap().extend(&pcm[..count * 2]);
                     }
+                }
+                if let Ok(count) = audio.decode_float(&bytes, &mut pcm, false) {
                     let mut q = samples.lock().unwrap();
                     q.extend(&pcm[..count * 2]);
                     while q.len() > 11520 {
                         q.pop_front();
+                    }
+                    let ready = q.len() >= config::AUDIO_SAMPLES * 3;
+                    drop(q);
+                    if playback.is_none() && ready {
+                        playback = Some(play(samples.clone())?);
                     }
                 }
             }

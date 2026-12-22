@@ -21,7 +21,9 @@ pub fn send_frame(
         ));
     }
     let count = data.len().div_ceil(PAYLOAD) as u16;
-    let burst = count.div_ceil(30).max(12) as usize;
+    // Spread a frame over at most about 30 ms, including large keyframes.
+    // Audio has its own sender and does not wait for these pauses.
+    let burst = count.div_ceil(15).max(4) as usize;
     let mut packet = [0; MTU];
     packet[..12].copy_from_slice(&tag.signal(kind));
     packet[12..16].copy_from_slice(&number.to_be_bytes());
@@ -43,6 +45,9 @@ pub struct Assembly {
     count: u16,
     next: u16,
     data: Vec<u8>,
+    received: Vec<bool>,
+    final_len: usize,
+    missing: u32,
 }
 pub enum Part {
     Ignore,
@@ -51,8 +56,10 @@ pub enum Part {
     Complete(Vec<u8>),
 }
 impl Assembly {
-    // Drop late/duplicate fragments. A missing fragment invalidates the
-    // reference chain, even if the next complete unit fits in one packet.
+    pub fn missing(&self) -> u32 {
+        self.missing
+    }
+    // Keep fragments of the current frame until the next frame arrives.
     pub fn push(&mut self, b: &[u8]) -> (Part, bool) {
         if !(HEADER + 1..=MTU).contains(&b.len()) {
             return (Part::Ignore, false);
@@ -69,29 +76,43 @@ impl Assembly {
         }
         let mut gap = false;
         if self.number != Some(number) {
+            self.missing = 0;
             if let Some(prev) = self.number {
                 let delta = number.wrapping_sub(prev);
                 if delta > i32::MAX as u32 {
                     return (Part::Ignore, false);
                 }
                 gap = delta != 1 || self.next != self.count;
+                self.missing = delta.saturating_sub(1);
             }
             self.number = Some(number);
             self.data.clear();
             self.next = 0;
             self.count = count;
+            self.received.clear();
+            self.received.resize(count as usize, false);
+            self.data.resize(count as usize * PAYLOAD, 0);
+            self.final_len = 0;
         }
-        if index < self.next {
-            return (Part::Ignore, false);
-        }
-        if index != self.next || count != self.count || self.data.len() + b.len() - HEADER > LIMIT {
-            self.next = u16::MAX;
-            self.data.clear();
+        if count != self.count {
             return (Part::Lost, true);
         }
-        self.data.extend_from_slice(&b[HEADER..]);
+        if self.received[index as usize] {
+            return (Part::Ignore, false);
+        }
+        let start = index as usize * PAYLOAD;
+        let end = start + b.len() - HEADER;
+        if end > LIMIT {
+            return (Part::Lost, true);
+        }
+        self.data[start..end].copy_from_slice(&b[HEADER..]);
+        self.received[index as usize] = true;
+        if index + 1 == count {
+            self.final_len = end;
+        }
         self.next += 1;
         if self.next == count {
+            self.data.truncate(self.final_len);
             (Part::Complete(std::mem::take(&mut self.data)), gap)
         } else {
             (Part::Pending, gap)
