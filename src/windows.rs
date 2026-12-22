@@ -1,8 +1,14 @@
 use super::*;
+#[path = "windows/audio.rs"]
+mod audio;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "virtual_display.rs"]
 mod virtual_display;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use audio::loopback;
+pub use audio::play;
+#[path = "windows/monitors.rs"]
+mod monitor_list;
+use monitor_list::monitors;
 use std::cell::RefCell;
 use windows::Win32::Graphics::Gdi::*;
 use windows::{
@@ -48,72 +54,6 @@ impl Drop for Desktop {
             ReleaseDC(None, self.screen);
         }
     }
-}
-fn loopback(q: Samples) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("No output device")?;
-    let config = device.default_output_config()?;
-    if config.sample_format() != cpal::SampleFormat::F32 {
-        return Err("WASAPI requires float32 audio".into());
-    }
-    let channels = config.channels() as usize;
-    let rate = config.sample_rate().0;
-    let mut phase = 0;
-    let stream = device.build_input_stream(
-        &config.into(),
-        move |data: &[f32], _| {
-            let mut buf = q.lock().unwrap();
-            for f in data.chunks_exact(channels) {
-                phase += config::AUDIO_RATE;
-                while phase >= rate {
-                    buf.push_back(f[0]);
-                    buf.push_back(f[1.min(channels - 1)]);
-                    phase -= rate;
-                }
-            }
-            while buf.len() > config::AUDIO_QUEUE {
-                buf.pop_front();
-            }
-        },
-        |e| eprintln!("{e}"),
-        None,
-    )?;
-    stream.play()?;
-    Ok(stream)
-}
-fn monitors() -> Vec<(isize, String)> {
-    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-        let list = &mut *(data.0 as *mut Vec<(isize, String)>);
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
-            let device = String::from_utf16_lossy(&info.szDevice);
-            let number = device
-                .trim_end_matches('\0')
-                .trim_start_matches(r"\\.\DISPLAY");
-            let r = info.monitorInfo.rcMonitor;
-            let primary = info.monitorInfo.dwFlags & 1 != 0;
-            let suffix = if primary { " (Primary)" } else { "" };
-            let label = format!(
-                "Monitor {number} · {} × {}{suffix}",
-                r.right - r.left,
-                r.bottom - r.top
-            );
-            list.insert(if primary { 0 } else { list.len() }, (m.0, label));
-        }
-        BOOL(1)
-    }
-    let mut list = Vec::new();
-    unsafe {
-        EnumDisplayMonitors(
-            None,
-            std::ptr::null(),
-            Some(collect),
-            LPARAM(std::ptr::addr_of_mut!(list) as isize),
-        );
-    }
-    list
 }
 fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -231,44 +171,6 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
             Ok(())
         }))
     }
-}
-pub fn play(q: Samples) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("No audio device")?;
-    let config = device.default_output_config()?;
-    if config.sample_format() != cpal::SampleFormat::F32 {
-        return Err("WASAPI requires float32 audio".into());
-    }
-    let channels = config.channels() as usize;
-    let rate = config.sample_rate().0;
-    let mut phase = rate;
-    let mut pair = [0.; 2];
-    let stream = device.build_output_stream(
-        &config.into(),
-        move |data: &mut [f32], _| {
-            let mut buf = q.lock().unwrap();
-            for f in data.chunks_exact_mut(channels) {
-                while phase >= rate {
-                    pair = [
-                        buf.pop_front().unwrap_or_default(),
-                        buf.pop_front().unwrap_or_default(),
-                    ];
-                    phase -= rate;
-                }
-                f.fill(0.);
-                f[0] = pair[0];
-                if channels > 1 {
-                    f[1] = pair[1];
-                }
-                phase += config::AUDIO_RATE;
-            }
-        },
-        |e| eprintln!("{e}"),
-        None,
-    )?;
-    stream.play()?;
-    Ok(stream)
 }
 #[path = "viewer.rs"]
 mod viewer;

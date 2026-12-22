@@ -1,12 +1,13 @@
 use super::{
     gpu::Gpu,
-    sample,
+    hardware, sample,
     transform::{self, Output, Runtime},
 };
-use crate::{video::Picture, Result};
-use windows::{core::GUID, Win32::Media::MediaFoundation::*};
-
-const DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+use crate::{
+    video::{Format, Picture},
+    Result,
+};
+use windows::Win32::Media::MediaFoundation::*;
 
 pub struct Decoder {
     transform: IMFTransform,
@@ -16,33 +17,39 @@ pub struct Decoder {
     _runtime: Runtime,
 }
 impl Decoder {
-    pub fn new(output: impl FnMut(Picture) + Send + 'static) -> Result<Self> {
+    pub fn new(format: Format, output: impl FnMut(Picture) + Send + 'static) -> Result<Self> {
         unsafe {
             let runtime = Runtime::new()?;
-            let transform = transform::create(DECODER)?;
-            let gpu = Gpu::new(&transform)?;
-            if let Ok(attributes) = transform.GetAttributes() {
-                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            let mut last = String::new();
+            for transform in hardware::transforms(format.codec, false)? {
+                match Self::configure(&transform, format) {
+                    Ok(gpu) => {
+                        return Ok(Self {
+                            transform,
+                            gpu,
+                            output: Box::new(output),
+                            time: 0,
+                            _runtime: runtime,
+                        })
+                    }
+                    Err(e) => last = e.to_string(),
+                }
             }
-            let input =
-                transform::media_type(MFVideoFormat_H264, Some(crate::config::DEFAULT_DISPLAY))?;
-            transform
-                .SetInputType(0, &input, 0)
-                .map_err(|e| format!("decoder input type: {e}"))?;
-            let output_type =
-                transform::media_type(MFVideoFormat_NV12, Some(crate::config::DEFAULT_DISPLAY))?;
-            transform
-                .SetOutputType(0, &output_type, 0)
-                .map_err(|e| format!("decoder output type: {e}"))?;
-            transform::start(&transform)?;
-            Ok(Self {
-                transform,
-                gpu,
-                output: Box::new(output),
-                time: 0,
-                _runtime: runtime,
-            })
+            Err(format!("No usable {} decoder with DXVA: {last}", format.codec).into())
         }
+    }
+
+    unsafe fn configure(transform: &IMFTransform, format: Format) -> Result<Gpu> {
+        let gpu = Gpu::new(transform, format)?;
+        if let Ok(attributes) = transform.GetAttributes() {
+            let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+        }
+        let input = transform::media_type(hardware::subtype(format.codec), Some(format.size))?;
+        transform.SetInputType(0, &input, 0)?;
+        let output = transform::media_type(MFVideoFormat_NV12, Some(format.size))?;
+        transform.SetOutputType(0, &output, 0)?;
+        transform::start(transform)?;
+        Ok(gpu)
     }
     pub fn decode(&mut self, data: &[u8]) -> Result<()> {
         unsafe {

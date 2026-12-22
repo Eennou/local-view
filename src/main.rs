@@ -19,8 +19,9 @@ mod platform;
 #[path = "linux.rs"]
 mod platform;
 mod receive;
-mod rtp;
+mod send;
 mod video;
+mod wire;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn destination(ip: Ipv4Addr) -> Result<SocketAddrV4> {
@@ -56,13 +57,21 @@ impl Worker {
         audio: bool,
         init: impl FnOnce(Option<Samples>) -> Result<Capture> + Send + 'static,
     ) -> Self {
+        Self::start_with(addr, audio, video::Codecs::ALL, init)
+    }
+    fn start_with(
+        addr: SocketAddrV4,
+        audio: bool,
+        codecs: video::Codecs,
+        init: impl FnOnce(Option<Samples>) -> Result<Capture> + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (notify, updates) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let samples = audio.then(Samples::default);
             init(samples.clone())
-                .and_then(|capture| run(addr, samples, capture, &flag, notify))
+                .and_then(|capture| send::run(addr, samples, capture, &flag, notify, codecs))
                 .map_err(|e| e.to_string())
         });
         Self {
@@ -93,160 +102,5 @@ impl Drop for Worker {
         }
     }
 }
-fn run(
-    addr: SocketAddrV4,
-    samples: Option<Samples>,
-    mut capture: Capture,
-    stop: &AtomicBool,
-    notify: std::sync::mpsc::Sender<&'static str>,
-) -> Result<()> {
-    let encoder_factory = video::EncoderFactory::new()?;
-    let mut mux = rtp::Mux::new(addr, samples.is_some())?;
-    let mut opus = if samples.is_some() {
-        Some(opus::Encoder::new(
-            config::AUDIO_RATE,
-            opus::Channels::Stereo,
-            opus::Application::Audio,
-        )?)
-    } else {
-        None
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut video: Option<video::Encoder> = None;
-    let mut frame = Frame::default();
-    let mut size = (0, 0);
-    let mut nv12 = Vec::new();
-    let mut start = Instant::now();
-    let mut next = 0;
-    let mut audio_time = 0;
-    let mut connected_once = false;
-    let mut reconnecting = false;
-    let mut keyframe = false;
-    let mut last_keyframe: Option<Instant> = None;
-    while !stop.load(Ordering::Acquire) {
-        match mux.link(Instant::now())? {
-            rtp::Link::Closed => return Ok(()),
-            rtp::Link::Waiting => {
-                if !reconnecting && (connected_once || start.elapsed() >= config::FEEDBACK_TIMEOUT)
-                {
-                    let _ = notify.send("Reconnecting…");
-                    reconnecting = true;
-                }
-                // Require a reply before the first frame. Later silence only changes the UI.
-                if !connected_once {
-                    if cfg!(target_os = "linux") {
-                        capture(&mut frame, None, stop)?;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-            }
-            rtp::Link::Streaming if !connected_once || reconnecting => {
-                connected_once = true;
-                reconnecting = false;
-                keyframe = true;
-                if size == (0, 0) {
-                    start = Instant::now();
-                }
-                let _ = notify.send(if samples.is_some() {
-                    "Sharing your screen with audio"
-                } else {
-                    "Sharing your screen"
-                });
-            }
-            rtp::Link::Streaming => {}
-        }
-        if cfg!(target_os = "linux")
-            || frame.width == 0
-            || start.elapsed().as_micros() * 9 / 100 >= next as u128
-        {
-            capture(
-                &mut frame,
-                Some(mux.viewport.unwrap_or(config::DEFAULT_DISPLAY)),
-                stop,
-            )?;
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        if frame.width == 0 {
-            if start.elapsed() > Duration::from_secs(10) {
-                return Err("No PipeWire frames. Shared memory buffers are required.".into());
-            }
-            thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        let (width, height) = (frame.width & !1, frame.height & !1);
-        if size != (width, height) {
-            if let Some(mut old) = video.take() {
-                old.flush()?;
-            }
-            let tx = tx.clone();
-            video = Some(encoder_factory.create(width, height, move |chunk| {
-                let _ = tx.send(chunk);
-            })?);
-            if size == (0, 0) {
-                start = Instant::now();
-                if let Some(q) = &samples {
-                    q.lock().unwrap().clear();
-                }
-            }
-            size = (width, height);
-            keyframe = true;
-            nv12.resize(width as usize * height as usize * 3 / 2, 0);
-        }
-        let now = (start.elapsed().as_micros() * 9 / 100) as u64;
-        if now >= next {
-            if mux.refresh && last_keyframe.is_none_or(|t| t.elapsed() >= rtp::REFRESH_INTERVAL) {
-                keyframe = true;
-            }
-            let (y, uv) = nv12.split_at_mut(width as usize * height as usize);
-            let mut img = yuv::YuvBiPlanarImageMut {
-                y_plane: yuv::BufferStoreMut::Borrowed(y),
-                uv_plane: yuv::BufferStoreMut::Borrowed(uv),
-                width,
-                height,
-                y_stride: width,
-                uv_stride: width,
-            };
-            yuv::bgra_to_yuv_nv12(
-                &mut img,
-                &frame.bgra,
-                frame.width * 4,
-                yuv::YuvRange::Limited,
-                yuv::YuvStandardMatrix::Bt709,
-                yuv::YuvConversionMode::Balanced,
-            )?;
-            let submitted = video.as_mut().unwrap().encode(&nv12, now, keyframe)?;
-            if submitted && keyframe {
-                last_keyframe = Some(Instant::now());
-                mux.refresh = false;
-                keyframe = false;
-            }
-            next = (now / config::VIDEO_TICKS + 1) * config::VIDEO_TICKS;
-        }
-        for chunk in rx.try_iter() {
-            mux.frame(true, chunk.pts.unwrap_or(now), &chunk.data)?;
-        }
-        if let (Some(q), Some(enc)) = (&samples, &mut opus) {
-            while now >= audio_time + config::AUDIO_TICKS {
-                let mut pcm = [0.; config::AUDIO_SAMPLES];
-                {
-                    let mut queue = q.lock().unwrap();
-                    for v in &mut pcm {
-                        *v = queue.pop_front().unwrap_or_default();
-                    }
-                }
-                let mut buf = [0; 4000];
-                let n = enc.encode_float(&pcm, &mut buf)?;
-                mux.frame(false, audio_time, &buf[..n])?;
-                audio_time += config::AUDIO_TICKS;
-            }
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

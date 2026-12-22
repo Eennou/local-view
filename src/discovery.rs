@@ -10,8 +10,8 @@ use std::{
     time::Instant,
 };
 static QUERY: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("LocalView/2 discover RTP {STREAM_PORT}"));
-const REPLY: &[u8] = b"LocalView/2 ready ";
+    std::sync::LazyLock::new(|| format!("LocalView/3 discover UDP {STREAM_PORT}"));
+const REPLY: &[u8] = b"LocalView/3 ready ";
 
 fn local(addr: SocketAddr) -> Option<Ipv4Addr> {
     let SocketAddr::V4(addr) = addr else {
