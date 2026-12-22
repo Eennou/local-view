@@ -57,6 +57,15 @@ sudo apt install build-essential cmake pkg-config libgtk-4-dev libpipewire-0.3-d
 
 Run `cargo run --release` from the project directory.
 
-For a Linux application menu entry, install `local-view` in a directory on your `PATH`, copy `assets/io.localview.App.desktop` to `~/.local/share/applications/`, and copy `assets/icons/linux.png` to `~/.local/share/icons/hicolor/512x512/apps/io.localview.App.png`. Desktop shells use the installed icon for the application launcher and taskbar.
+## Linux desktop icon
+
+Run `./local-view` directly. For GNOME to display **Local View** in the dock and application switcher, the portable app creates two temporary files under `$XDG_DATA_HOME` (normally `~/.local/share`).
+
+- `applications/io.localview.App.desktop`
+- `icons/hicolor/512x512/apps/io.localview.App.png`
+
+Local View removes these files on normal exit. After a crash or forced termination, they may remain until the next normal exit. GNOME may take a few seconds to refresh.
+
+For a permanent launcher, run `./local-view --install`. This copies the executable to `io.localview.App/local-view` under the same data directory. While that installation exists, portable launches keep its launcher and icon in place.
 
 Ports, timeouts and video settings are in [config.rs](src/config.rs).

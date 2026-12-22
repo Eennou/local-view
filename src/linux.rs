@@ -252,6 +252,9 @@ async fn start(addr: Option<SocketAddrV4>, audio: bool, virtual_display: bool) -
         let worker = receive::listen(frames.clone())?;
         let pic = gtk::Picture::new();
         let win = viewer_window(&pic);
+        if let Some(app) = gtk::gio::Application::default().and_downcast::<gtk::Application>() {
+            win.set_application(Some(&app));
+        }
         win.present();
         return Ok(Stream {
             worker,
@@ -356,8 +359,13 @@ fn show_devices(
     *previous = devices;
 }
 pub fn run() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--install")) {
+        return icon::install();
+    }
+    glib::set_application_name("Local View");
+    glib::set_prgname(Some("local-view"));
     gtk::init()?;
-    let _icon = icon::Icon::install().map_err(|e| eprintln!("Cannot load application icon: {e}"));
+    gtk::Window::set_default_icon_name(icon::ID);
     init_adwaita();
     let css = gtk::CssProvider::new();
     css.load_from_data(
@@ -381,9 +389,15 @@ pub fn run() -> Result<()> {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
-    let app = gtk::Application::builder()
-        .application_id("io.localview.App")
-        .build();
+    let app = gtk::Application::builder().application_id(icon::ID).build();
+    // Only the primary instance receives startup. Keep its temporary files
+    // alive until the main loop exits, even when another launch activates it.
+    let registration = Rc::new(RefCell::new(None));
+    let guard = registration.clone();
+    app.connect_startup(move |_| match icon::register() {
+        Ok(files) => *guard.borrow_mut() = files,
+        Err(e) => eprintln!("Cannot register Local View with the desktop: {e}"),
+    });
     app.connect_activate(move |app| {
         if let Some(window) = app.active_window() {
             window.present();
@@ -664,7 +678,9 @@ pub fn run() -> Result<()> {
         });
         window.present();
     });
-    if app.run() != glib::ExitCode::SUCCESS {
+    let exit = app.run();
+    registration.borrow_mut().take();
+    if exit != glib::ExitCode::SUCCESS {
         return Err("GTK startup failed".into());
     }
     Ok(())
