@@ -15,6 +15,17 @@ pub struct Sender {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+const PACKET_INTERVAL: Duration = Duration::from_millis(20);
+
+fn next_deadline(previous: Instant, now: Instant) -> Instant {
+    let deadline = previous + PACKET_INTERVAL;
+    if now.saturating_duration_since(deadline) >= PACKET_INTERVAL * 2 {
+        now + PACKET_INTERVAL
+    } else {
+        deadline
+    }
+}
+
 impl Sender {
     pub fn new(socket: UdpSocket, tag: wire::Tag, samples: Samples) -> Result<Self> {
         let mut encoder = opus::Encoder::new(
@@ -35,8 +46,9 @@ impl Sender {
                     thread::sleep((next - now).min(Duration::from_millis(5)));
                     continue;
                 }
-                // Do not burst old audio after a scheduling stall.
-                next = now + Duration::from_millis(20);
+                // Preserve the clock across small scheduling delays. Reset only
+                // after a long stall, so we never emit an unbounded burst.
+                next = next_deadline(next, now);
                 let mut pcm = [0.; config::AUDIO_SAMPLES];
                 if let Ok(mut queue) = samples.lock() {
                     for sample in &mut pcm {
@@ -63,6 +75,19 @@ impl Sender {
             worker: Some(worker),
         })
     }
+}
+
+#[test]
+fn audio_clock_does_not_accumulate_scheduler_delay() {
+    let start = Instant::now();
+    let mut deadline = start;
+    for frame in 0..1_000 {
+        let actual = start + PACKET_INTERVAL * frame + Duration::from_millis(1);
+        deadline = next_deadline(deadline, actual);
+    }
+    assert_eq!(deadline, start + PACKET_INTERVAL * 1_000);
+    let late = deadline + Duration::from_secs(1);
+    assert_eq!(next_deadline(deadline, late), late + PACKET_INTERVAL);
 }
 
 impl Drop for Sender {
