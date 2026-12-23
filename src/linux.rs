@@ -330,7 +330,7 @@ fn init_adwaita() -> bool {
 
 fn selected_target(list: &gtk::ListBox, devices: &discovery::Devices) -> Option<Target> {
     let index = list.selected_row()?.index();
-    devices.get(index as usize).map(|d| d.0)
+    devices.get(index as usize).and_then(|d| d.target)
 }
 
 fn show_devices(
@@ -342,18 +342,22 @@ fn show_devices(
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
-    for (target, caption) in &devices {
+    for device in &devices {
         let label = gtk::Label::builder()
-            .label(caption.as_str())
+            .label(device.caption.as_str())
             .xalign(0.)
             .margin_start(12)
             .margin_end(12)
             .height_request(38)
             .ellipsize(gtk::pango::EllipsizeMode::Start)
             .build();
-        let row = gtk::ListBoxRow::builder().child(&label).build();
+        let row = gtk::ListBoxRow::builder()
+            .child(&label)
+            .selectable(device.target.is_some())
+            .activatable(device.target.is_some())
+            .build();
         list.append(&row);
-        if Some(*target) == selected {
+        if selected.is_some() && device.target == selected {
             list.select_row(Some(&row));
         }
     }
@@ -404,6 +408,7 @@ pub fn run() -> Result<()> {
             window.present();
             return;
         }
+        video::warm_up();
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("Local View")
@@ -582,6 +587,7 @@ pub fn run() -> Result<()> {
         let perform = move |include_audio: bool| {
             let Some(b) = action.upgrade() else { return };
             if current.borrow_mut().take().is_some() {
+                video::warm_up();
                 refresh(false, "Stopped");
                 return;
             }
@@ -670,6 +676,7 @@ pub fn run() -> Result<()> {
             let end = state.borrow_mut().as_mut().and_then(|s| s.poll());
             if let Some(msg) = end {
                 state.borrow_mut().take();
+                video::warm_up();
                 update(false, &msg);
                 if msg != "Stopped" {
                     error::show(&window, &msg);

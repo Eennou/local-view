@@ -3,16 +3,29 @@
 use crate::config::{
     DISCOVERY_INTERVAL as PERIOD, DISCOVERY_PORT as PORT, RECEIVER_TTL as TTL, STREAM_PORT,
 };
-use crate::wire::{fingerprint, Target};
+use crate::wire::{fingerprint, Target, Version, VERSION};
 use std::{
     collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     time::Instant,
 };
-static QUERY: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("LocalView/4 discover UDP {STREAM_PORT}"));
-const REPLY: &[u8] = b"LocalView/4 ready ";
+// Keep discovery framing stable across majors so incompatible devices remain visible.
+const QUERY: &[u8] = b"LocalView discover ";
+const REPLY: &[u8] = b"LocalView ready ";
+
+fn query(version: Version) -> Vec<u8> {
+    let mut packet = QUERY.to_vec();
+    packet.extend(STREAM_PORT.to_be_bytes());
+    packet.extend(version.encode());
+    packet
+}
+
+fn is_query(packet: &[u8]) -> bool {
+    packet.strip_prefix(QUERY).is_some_and(|body| {
+        body.len() == 2 + Version::LEN && body.starts_with(&STREAM_PORT.to_be_bytes())
+    })
+}
 
 fn local(addr: SocketAddr) -> Option<Ipv4Addr> {
     let SocketAddr::V4(addr) = addr else {
@@ -54,13 +67,12 @@ impl Responder {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
         socket.set_nonblocking(true)?;
         let label = name(host);
+        let label = if label.is_empty() { "Receiver" } else { &label };
         let mut response = REPLY.to_vec();
+        response.extend(VERSION.encode());
         response.extend_from_slice(key);
-        response.extend(if label.is_empty() {
-            b"Receiver".as_slice()
-        } else {
-            label.as_bytes()
-        });
+        response.push(label.len() as u8);
+        response.extend_from_slice(label.as_bytes());
         Ok(Self { socket, response })
     }
     pub fn poll(&self, ready: bool) {
@@ -69,14 +81,69 @@ impl Responder {
             let Ok((len, addr)) = self.socket.recv_from(&mut buf) else {
                 break;
             };
-            if ready && &buf[..len] == QUERY.as_bytes() && local(addr).is_some() {
+            if ready && is_query(&buf[..len]) && local(addr).is_some() {
                 let _ = self.socket.send_to(&self.response, addr);
             }
         }
     }
 }
 
-pub type Devices = Vec<(Target, String)>;
+#[derive(Debug, PartialEq)]
+pub struct Device {
+    pub target: Option<Target>,
+    pub caption: String,
+}
+
+pub type Devices = Vec<Device>;
+
+#[derive(PartialEq)]
+struct Announcement {
+    version: Version,
+    key: [u8; 32],
+    label: String,
+}
+
+impl Announcement {
+    fn parse(packet: &[u8]) -> Option<Self> {
+        let (version, rest) = packet
+            .strip_prefix(REPLY)?
+            .split_first_chunk::<{ Version::LEN }>()?;
+        let (key, rest) = rest.split_first_chunk::<32>()?;
+        let (&len, raw) = rest.split_first()?;
+        let label = std::str::from_utf8(raw).ok()?;
+        if raw.len() != len as usize || label.is_empty() || name(label) != label {
+            return None;
+        }
+        Some(Self {
+            version: Version::decode(*version),
+            key: *key,
+            label: label.to_owned(),
+        })
+    }
+
+    fn device(&self, ip: Ipv4Addr) -> Device {
+        let Self {
+            version,
+            key,
+            label,
+        } = self;
+        if VERSION.negotiate(*version).is_none() {
+            return Device {
+                target: None,
+                caption: format!(
+                    "{label} · {ip}\nIncompatible protocol {version} (local {VERSION})"
+                ),
+            };
+        }
+        Device {
+            target: Some(Target {
+                addr: SocketAddrV4::new(ip, STREAM_PORT),
+                key: *key,
+            }),
+            caption: format!("{label} · v{version} · {ip} · {}", fingerprint(key)),
+        }
+    }
+}
 pub fn hint(receiving: bool) -> &'static str {
     if receiving {
         "Press Start Receiving to make this device available to senders."
@@ -88,7 +155,7 @@ pub fn hint(receiving: bool) -> &'static str {
 pub struct Browser {
     socket: UdpSocket,
     last: Option<Instant>,
-    peers: BTreeMap<Ipv4Addr, ([u8; 32], String, Instant)>,
+    peers: BTreeMap<Ipv4Addr, (Announcement, Instant)>,
 }
 impl Browser {
     pub fn new() -> io::Result<Self> {
@@ -105,7 +172,7 @@ impl Browser {
         let now = Instant::now();
         if self.last.is_none_or(|t| now.duration_since(t) >= PERIOD) {
             let _ = self.socket.send_to(
-                QUERY.as_bytes(),
+                &query(VERSION),
                 SocketAddrV4::new(Ipv4Addr::BROADCAST, PORT),
             );
             self.last = Some(now);
@@ -115,7 +182,7 @@ impl Browser {
     fn collect(&mut self, now: Instant, port: u16) -> Option<Devices> {
         let before = self.peers.len();
         self.peers
-            .retain(|_, (_, _, seen)| now.duration_since(*seen) < TTL);
+            .retain(|_, (_, seen)| now.duration_since(*seen) < TTL);
         let mut changed = before != self.peers.len();
         let mut buf = [0; 192];
         for _ in 0..64 {
@@ -126,35 +193,22 @@ impl Browser {
             if addr.port() != port || len == buf.len() {
                 continue;
             }
-            let Some((key, raw)) = buf[..len]
-                .strip_prefix(REPLY)
-                .and_then(|b| b.split_first_chunk::<32>())
-            else {
+            let Some(announcement) = Announcement::parse(&buf[..len]) else {
                 continue;
             };
-            let Ok(label) = std::str::from_utf8(raw) else {
-                continue;
-            };
-            if label.is_empty() || name(label) != label {
-                continue;
-            }
             if self.peers.len() >= 64 && !self.peers.contains_key(&ip) {
                 continue;
             }
-            let old = self.peers.insert(ip, (*key, label.to_owned(), now));
-            changed |=
-                old.is_none_or(|(old_key, previous, _)| old_key != *key || previous != label);
+            changed |= self
+                .peers
+                .get(&ip)
+                .is_none_or(|(old, _)| *old != announcement);
+            self.peers.insert(ip, (announcement, now));
         }
         changed.then(|| {
             self.peers
                 .iter()
-                .map(|(ip, (key, label, _))| {
-                    let target = Target {
-                        addr: SocketAddrV4::new(*ip, STREAM_PORT),
-                        key: *key,
-                    };
-                    (target, format!("{label} · {ip} · {}", fingerprint(key)))
-                })
+                .map(|(ip, (announcement, _))| announcement.device(*ip))
                 .collect()
         })
     }
@@ -165,29 +219,32 @@ fn discovery_cycle() {
     let port = server.socket.local_addr().unwrap().port();
     let mut client = Browser::new().unwrap();
     let now = Instant::now();
-    let query = |browser: &Browser, ready| {
+    let request = |browser: &Browser, ready| {
         browser
             .socket
-            .send_to(QUERY.as_bytes(), (Ipv4Addr::LOCALHOST, port))
+            .send_to(&query(VERSION), (Ipv4Addr::LOCALHOST, port))
             .unwrap();
         server.poll(ready);
     };
-    query(&client, false);
+    request(&client, false);
     assert_eq!(client.collect(now, port), None);
-    query(&client, true);
+    request(&client, true);
     assert_eq!(
         client.collect(now, port),
-        Some(vec![(
-            Target {
+        Some(vec![Device {
+            target: Some(Target {
                 addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, STREAM_PORT),
                 key: [7; 32]
-            },
-            format!("Office-PC · 127.0.0.1 · {}", fingerprint(&[7; 32]))
-        )])
+            }),
+            caption: format!(
+                "Office-PC · v{VERSION} · 127.0.0.1 · {}",
+                fingerprint(&[7; 32])
+            )
+        }])
     );
-    query(&client, true);
+    request(&client, true);
     assert_eq!(client.collect(now + PERIOD, port), None);
-    server.response[REPLY.len()] = 8;
+    server.response[REPLY.len() + Version::LEN] = 8;
     server
         .socket
         .send_to(
@@ -199,7 +256,49 @@ fn discovery_cycle() {
         )
         .unwrap();
     let changed = client.collect(now + PERIOD, port).unwrap();
-    assert_eq!(changed[0].0.key[0], 8);
+    assert_eq!(changed[0].target.unwrap().key[0], 8);
     assert_eq!(client.collect(now + TTL, port), None);
     assert_eq!(client.collect(now + TTL + PERIOD, port), Some(vec![]));
+}
+
+#[test]
+fn incompatible_receivers_are_visible_but_unavailable() {
+    let mut server = Responder::bind(0, "Office-PC", &[7; 32]).unwrap();
+    let port = server.socket.local_addr().unwrap().port();
+    let mut client = Browser::new().unwrap();
+    let now = Instant::now();
+    let mut bytes = VERSION.encode();
+    bytes[1] ^= 1;
+    let other = Version::decode(bytes);
+    let discover = |server: &Responder, client: &mut Browser| {
+        client
+            .socket
+            .send_to(&query(other), (Ipv4Addr::LOCALHOST, port))
+            .unwrap();
+        server.poll(true);
+        client.collect(now, port).unwrap().pop().unwrap()
+    };
+    assert!(discover(&server, &mut client).target.is_some());
+    server.response[REPLY.len()..REPLY.len() + Version::LEN].copy_from_slice(&bytes);
+    let device = discover(&server, &mut client);
+    assert!(device.target.is_none());
+    assert!(device
+        .caption
+        .contains(&format!("Incompatible protocol {other}")));
+}
+
+#[test]
+fn discovery_rejects_truncated_and_oversized_packets() {
+    let mut request = query(VERSION);
+    let mut reply = Responder::bind(0, "Office-PC", &[7; 32]).unwrap().response;
+    for len in 0..request.len() {
+        assert!(!is_query(&request[..len]));
+    }
+    for len in 0..reply.len() {
+        assert!(Announcement::parse(&reply[..len]).is_none());
+    }
+    request.push(0);
+    reply.push(0);
+    assert!(!is_query(&request));
+    assert!(Announcement::parse(&reply).is_none());
 }

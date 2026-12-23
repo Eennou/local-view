@@ -115,6 +115,8 @@ pub(super) fn receive<P>(
     } else {
         None
     };
+    let normal_timeout = socket.read_timeout()?;
+    let mut negotiating = false;
     let mut server = wire::Server::new(socket, identity);
     while !stop.load(Ordering::Acquire) {
         let channel = server.active();
@@ -134,6 +136,18 @@ pub(super) fn receive<P>(
         }
         if let Some(responder) = &discovery {
             responder.poll(channel.is_none());
+        }
+        // The decoder becomes ready on another thread while the sender waits
+        // for ACCEPT. Poll briefly only until the first decision is sent.
+        let pending = source.as_ref().is_some_and(Session::negotiating);
+        if pending != negotiating {
+            let timeout = if pending {
+                Some(Duration::from_millis(5))
+            } else {
+                normal_timeout
+            };
+            server.socket.set_read_timeout(timeout)?;
+            negotiating = pending;
         }
         let (n, from) = match server.socket.recv_from(&mut packet) {
             Ok(v) => v,
@@ -203,7 +217,7 @@ pub(super) fn receive<P>(
         }
         if &b[..4] == wire::VIDEO {
             active.video(b, socket);
-        } else if &b[..4] == wire::AUDIO {
+        } else if &b[..4] == wire::AUDIO && socket.supports(wire::Feature::AUDIO) {
             if let (wire::media::Part::Complete(bytes), _) = active.audio.push(b) {
                 let mut pcm = [0.; config::AUDIO_SAMPLES];
                 let missing = active.audio.missing().min(3);

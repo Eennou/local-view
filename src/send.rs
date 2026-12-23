@@ -132,7 +132,10 @@ pub(super) fn run(
                     active.streaming = true;
                     start = Instant::now();
                     next = 0;
-                    if let Some(q) = &samples {
+                    if let Some(q) = samples
+                        .as_ref()
+                        .filter(|_| link.socket.supports(wire::Feature::AUDIO))
+                    {
                         q.lock().unwrap().clear();
                         active.audio = Some(audio::Sender::new(
                             link.socket.clone(),
@@ -140,7 +143,7 @@ pub(super) fn run(
                             q.clone(),
                         )?);
                     }
-                    let _ = notify.send(status(active.format.codec, samples.is_some()));
+                    let _ = notify.send(status(active.format.codec, active.audio.is_some()));
                 }
             }
         }

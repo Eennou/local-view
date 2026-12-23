@@ -367,7 +367,7 @@ thread_local! {
 }
 fn selected_target(selector: &Selector) -> windows::core::Result<Option<Target>> {
     let index = selector.SelectedIndex()?;
-    Ok(RECEIVERS.with_borrow(|devices| devices.get(index as usize).map(|d| d.0)))
+    Ok(RECEIVERS.with_borrow(|devices| devices.get(index as usize).and_then(|d| d.target)))
 }
 fn visible(element: &impl Interface, show: bool) -> windows::core::Result<()> {
     element.cast::<UIElement>()?.SetVisibility(if show {
@@ -387,10 +387,10 @@ fn show_devices(
     items.Clear()?;
     visible(empty, devices.is_empty())?;
     let mut index = -1;
-    for (i, (target, caption)) in devices.iter().enumerate() {
-        let label = HSTRING::from(caption.as_str());
+    for (i, device) in devices.iter().enumerate() {
+        let label = HSTRING::from(device.caption.as_str());
         items.Append(windows::Foundation::PropertyValue::CreateString(label)?)?;
-        if Some(*target) == old {
+        if old.is_some() && device.target == old {
             index = i as i32;
         }
     }
@@ -410,6 +410,7 @@ pub fn run() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--virtual-display")) {
         return virtual_display::host();
     }
+    video::warm_up();
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _manager = WindowsXamlManager::InitializeForCurrentThread()?;
@@ -526,6 +527,7 @@ pub fn run() -> Result<()> {
         let theme_root = root.clone();
         let perform = move |include_audio: bool| -> windows::core::Result<()> {
             if STATE.with_borrow_mut(Option::take).is_some() {
+                video::warm_up();
                 return refresh(false, "Stopped");
             }
             let rx = mode.IsChecked()?.Value()?;
@@ -624,6 +626,7 @@ pub fn run() -> Result<()> {
                 let ended = STATE.with_borrow_mut(|s| s.as_mut().and_then(Active::poll));
                 if let Some(reason) = ended {
                     STATE.set(None);
+                    video::warm_up();
                     update(false, &reason)?;
                 }
             }

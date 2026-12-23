@@ -57,26 +57,21 @@ fn handshake_pins_the_key_and_retries_the_same_reply() {
     let peer = client.local_addr().unwrap();
     let server_public = identity.public;
     let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), identity);
-    let request = |key: &[u8]| {
-        let mut nk = handshake::builder()
-            .unwrap()
-            .remote_public_key(key)
-            .unwrap()
-            .build_initiator()
-            .unwrap();
-        let mut packet = [0; 52];
-        packet[..4].copy_from_slice(b"LV4K");
-        nk.write_message(&[], &mut packet[4..]).unwrap();
-        packet
-    };
+    let request = |key: &[u8]| handshake::initiate(key, VERSION).unwrap().1;
     let correct = request(&server_public);
     server.receive(peer, &request(&wrong.public), &mut []);
     assert!(server.active().is_none());
+    server.receive(peer, &correct[..correct.len() - 1], &mut []);
+    let mut tampered = correct;
+    tampered[36] ^= 1;
+    server.receive(peer, &tampered, &mut []);
+    assert!(server.active().is_none());
     let mut response = || {
         server.receive(peer, &correct, &mut []);
-        let mut buf = [0; 52];
+        let mut buf = correct;
         assert_eq!(client.recv_from(&mut buf).unwrap().0, buf.len());
         buf
     };
     assert_eq!(response(), response());
+    assert_eq!(server.active().unwrap().peer_version(), VERSION);
 }

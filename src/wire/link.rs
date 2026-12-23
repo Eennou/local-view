@@ -32,7 +32,7 @@ pub struct Link {
 
 impl Link {
     pub fn connect(target: Target, stop: &AtomicBool) -> Result<Self> {
-        let socket = Arc::new(handshake::connect(target, stop)?);
+        let socket = Arc::new(handshake::connect(target, VERSION, stop)?);
         let addr = target.addr;
         let session = std::collections::hash_map::RandomState::new().hash_one(addr) as u32;
         let now = Instant::now();
@@ -119,7 +119,11 @@ impl Link {
                 .started
                 .is_some_and(|t| now.duration_since(t) >= CONNECT_TIMEOUT)
             {
-                return Err("LV4 connected, but video negotiation timed out.".into());
+                return Err(format!(
+                    "Connected to Local View {}, but video negotiation timed out.",
+                    self.socket.peer_version()
+                )
+                .into());
             }
             return Ok(State::Waiting);
         }

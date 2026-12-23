@@ -1,4 +1,4 @@
-//! Local View 4. All integers use network byte order. A session is scoped
+//! Local View. All integers use network byte order. A session is scoped
 //! to one UDP endpoint. Each encoder attempt has a fresh generation.
 use crate::video::{self, Codecs, Format};
 use std::{io, net::UdpSocket, time::Duration};
@@ -6,20 +6,22 @@ use std::{io, net::UdpSocket, time::Duration};
 mod handshake;
 mod link;
 mod secure;
+mod version;
 pub use handshake::{Identity, Server};
 pub use link::{Link, State};
 pub use secure::{fingerprint, Channel, Target};
+pub use version::{Feature, Version, VERSION};
 pub mod media;
 
-pub const HELLO: &[u8; 4] = b"LV4?";
-pub const VIEW: &[u8; 4] = b"LV4R";
-pub const OFFER: &[u8; 4] = b"LV4O";
-pub const ACCEPT: &[u8; 4] = b"LV4+";
-pub const REJECT: &[u8; 4] = b"LV4!";
-pub const CLOSED: &[u8; 4] = b"LV4-";
-pub const REFRESH: &[u8; 4] = b"LV4I";
-pub const VIDEO: &[u8; 4] = b"LV4V";
-pub const AUDIO: &[u8; 4] = b"LV4A";
+pub const HELLO: &[u8; 4] = b"LV:?";
+pub const VIEW: &[u8; 4] = b"LV:R";
+pub const OFFER: &[u8; 4] = b"LV:O";
+pub const ACCEPT: &[u8; 4] = b"LV:+";
+pub const REJECT: &[u8; 4] = b"LV:!";
+pub const CLOSED: &[u8; 4] = b"LV:-";
+pub const REFRESH: &[u8; 4] = b"LV:I";
+pub const VIDEO: &[u8; 4] = b"LV:V";
+pub const AUDIO: &[u8; 4] = b"LV:A";
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

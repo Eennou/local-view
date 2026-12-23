@@ -73,7 +73,6 @@ fn decode(
     status: &AtomicU8,
     frames: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
-    video::vulkan_probe::report_once();
     let mut resizer = Resizer::new();
     let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let out = delivered.clone();
