@@ -1,6 +1,6 @@
 # Local View
 
-Share monitor and system audio between two computers on a LAN. Small portable executable on Windows and Linux (Wayland).
+Share screen and system audio between two computers on a LAN. Small portable executable on Windows and Linux (Wayland).
 
 ## Usage
 
