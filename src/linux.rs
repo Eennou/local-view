@@ -6,7 +6,12 @@ mod icon;
 #[path = "portal.rs"]
 mod portal;
 use gtk::{glib, prelude::*};
-use std::{cell::RefCell, ffi::c_void, os::fd::IntoRawFd, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    os::fd::IntoRawFd,
+    rc::Rc,
+};
 mod pw {
     use super::*;
     extern "C" {
@@ -328,6 +333,63 @@ fn init_adwaita() -> bool {
     .is_some()
 }
 
+fn address_menu(address: Rc<Cell<Option<Ipv4Addr>>>) -> gtk::MenuButton {
+    let entry = gtk::Entry::builder()
+        .placeholder_text("192.168.1.10")
+        .build();
+    let error = gtk::Label::new(None);
+    error.add_css_class("error");
+    let add = gtk::Button::with_label("Add");
+    add.add_css_class("suggested-action");
+    let cancel = gtk::Button::with_label("Cancel");
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_homogeneous(true);
+    actions.append(&add);
+    actions.append(&cancel);
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    form.set_width_request(260);
+    form.append(&gtk::Label::new(Some("Receiver IPv4")));
+    form.append(&entry);
+    form.append(&error);
+    form.append(&actions);
+    let popup = gtk::Popover::builder().child(&form).build();
+    let saved = address.clone();
+    let field = entry.clone();
+    let message = error.clone();
+    popup.connect_show(move |_| {
+        message.set_visible(false);
+        field.set_text(&saved.get().map(|ip| ip.to_string()).unwrap_or_default());
+        field.grab_focus();
+        field.select_region(0, -1);
+    });
+    let weak = popup.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(popup) = weak.upgrade() {
+            popup.popdown();
+        }
+    });
+    let weak = popup.downgrade();
+    entry.connect_activate(move |field| match discovery::manual_ip(&field.text()) {
+        Ok(ip) => {
+            address.set(ip);
+            if let Some(popup) = weak.upgrade() {
+                popup.popdown();
+            }
+        }
+        Err(msg) => {
+            error.set_text(msg);
+            error.set_visible(true);
+        }
+    });
+    add.connect_clicked(move |_| entry.emit_activate());
+    let button = gtk::MenuButton::builder()
+        .label("+ Add by IP")
+        .popover(&popup)
+        .build();
+    button.add_css_class("flat");
+    button
+}
+
 fn selected_target(list: &gtk::ListBox, devices: &discovery::Devices) -> Option<Target> {
     let index = list.selected_row()?.index();
     devices.get(index as usize).and_then(|d| d.target)
@@ -463,7 +525,12 @@ pub fn run() -> Result<()> {
         let picker_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let heading = gtk::Label::builder().label("Receivers").xalign(0.).build();
         heading.add_css_class("heading");
-        picker_box.append(&heading);
+        let address = Rc::new(Cell::new(None));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        heading.set_hexpand(true);
+        header.append(&heading);
+        header.append(&address_menu(address.clone()));
+        picker_box.append(&header);
         let scroll = gtk::ScrolledWindow::builder()
             .min_content_height(120)
             .vexpand(true)
@@ -577,8 +644,10 @@ pub fn run() -> Result<()> {
                 .upgrade()
                 .is_some_and(|p| p.is_visible() && p.is_sensitive())
             {
-                if let Some(found) = browser.as_mut().and_then(discovery::Browser::poll) {
-                    show_devices(&list, &mut peers.borrow_mut(), found);
+                if let Some(browser) = &mut browser {
+                    if let Some(found) = browser.poll(address.get()) {
+                        show_devices(&list, &mut peers.borrow_mut(), found);
+                    }
                 }
             }
             glib::ControlFlow::Continue

@@ -137,7 +137,7 @@ pub(super) fn receive<P>(
         let std::net::IpAddr::V4(ip) = from.ip() else {
             continue;
         };
-        if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
+        if !discovery::allowed(ip) {
             continue;
         }
         let Some((socket, n)) = server.receive(from, &packet[..n], &mut plain) else {

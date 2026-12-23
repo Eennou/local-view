@@ -1,19 +1,38 @@
 use crate::{config, Result, Samples};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-pub(super) fn loopback(q: Samples) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_output_device()
+pub(super) struct Source {
+    pub samples: Samples,
+    pub device: Option<cpal::Device>,
+}
+
+pub(super) fn devices() -> Vec<(cpal::Device, String)> {
+    match cpal::default_host().output_devices() {
+        Ok(devices) => devices
+            .filter_map(|device| device.description().ok().map(|name| (device, name.name().to_string())))
+            .collect(),
+        Err(e) => {
+            eprintln!("Cannot list output devices: {e}");
+            Vec::new()
+        }
+    }
+}
+
+pub(super) fn loopback(source: Source) -> Result<cpal::Stream> {
+    let q = source.samples;
+    let device = source
+        .device
+        .or_else(|| cpal::default_host().default_output_device())
         .ok_or("No output device")?;
     let config = device.default_output_config()?;
     if config.sample_format() != cpal::SampleFormat::F32 {
         return Err("WASAPI requires float32 audio".into());
     }
     let channels = config.channels() as usize;
-    let rate = config.sample_rate().0;
+    let rate = config.sample_rate() as u32;
     let mut phase = 0;
     let stream = device.build_input_stream(
-        &config.into(),
+        config.into(),
         move |data: &[f32], _| {
             let mut buf = q.lock().unwrap();
             for f in data.chunks_exact(channels) {
@@ -43,11 +62,11 @@ pub fn play(q: Samples) -> Result<cpal::Stream> {
         return Err("WASAPI requires float32 audio".into());
     }
     let channels = config.channels() as usize;
-    let rate = config.sample_rate().0;
+    let rate = config.sample_rate() as u32;
     let mut phase = rate;
     let mut pair = [0.; 2];
     let stream = device.build_output_stream(
-        &config.into(),
+        config.into(),
         move |data: &mut [f32], _| {
             let mut buf = q.lock().unwrap();
             for f in data.chunks_exact_mut(channels) {

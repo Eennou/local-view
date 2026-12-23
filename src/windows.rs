@@ -29,11 +29,12 @@ use windows::{
     },
     UI::Xaml::{
         Controls::{
-            Control, ItemsControl, MenuFlyout, MenuFlyoutItem,
-            Primitives::{ButtonBase, Selector, ToggleButton},
-            SplitButton, SplitButtonClickEventArgs, TextBlock,
+            Button, Control, ItemsControl,
+            Primitives::{ButtonBase, FlyoutBase, Selector, ToggleButton},
+            SplitButton, SplitButtonClickEventArgs, TextBlock, TextBox,
         },
-        ElementTheme, FrameworkElement,
+        ElementTheme, FocusState, FrameworkElement,
+        Input::KeyEventHandler,
         Hosting::*,
         Markup::XamlReader,
         RoutedEventHandler, UIElement, Visibility,
@@ -94,7 +95,7 @@ impl Drop for Desktop {
         }
     }
 }
-fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
+fn capture(q: Option<audio::Source>, monitor: isize) -> Result<Capture> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if monitor == 0 {
         return virtual_display::capture(q);
@@ -102,7 +103,32 @@ fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
     desktop(q, monitor, None)
 }
 
-fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result<Capture> {
+#[test]
+#[ignore = "Requires an interactive Windows desktop with two monitors"]
+fn capture_left_monitor() {
+    let displays = monitors();
+    assert!(displays.len() >= 2);
+    let bounds = |id| unsafe {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(GetMonitorInfoW(HMONITOR(id), &mut info).as_bool());
+        info.rcMonitor
+    };
+    let (id, _) = displays.iter().min_by_key(|(id, _)| bounds(*id).left).unwrap();
+    let rect = bounds(*id);
+    let mut grab = desktop(None, *id, None).unwrap();
+    let mut frame = Frame::default();
+    for _ in 0..10 {
+        grab(&mut frame, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(frame.width, (rect.right - rect.left) as u32);
+        assert_eq!(frame.height, (rect.bottom - rect.top) as u32);
+        assert_eq!(frame.bgra.len(), frame.width as usize * frame.height as usize * 4);
+    }
+}
+
+fn desktop(q: Option<audio::Source>, monitor: isize, expected: Option<RECT>) -> Result<Capture> {
     let sound = q.map(loopback).transpose()?;
     unsafe {
         let mut info = MONITORINFO {
@@ -162,6 +188,8 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
             {
                 return Err("Display layout changed. Restart sharing.".into());
             }
+            // CAPTUREBLT can flicker the system pointer across the entire desktop.
+            // The stream's cursor is composited separately below.
             if !BitBlt(
                 desktop.dc,
                 0,
@@ -171,7 +199,7 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
                 screen,
                 r.left,
                 r.top,
-                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+                SRCCOPY,
             )
             .as_bool()
             {
@@ -230,10 +258,17 @@ struct Active {
     view: Option<View>,
 }
 const SHOW_RECEIVER: u32 = WM_APP + 1;
-fn start(target: Option<(Target, isize)>, audio: bool, theme: ElementTheme) -> Result<Active> {
+fn start(
+    target: Option<(Target, isize)>,
+    audio: bool,
+    device: Option<cpal::Device>,
+    theme: ElementTheme,
+) -> Result<Active> {
     if let Some((receiver, monitor)) = target {
         return Ok(Active {
-            worker: Worker::start(destination(receiver)?, audio, move |q| capture(q, monitor)),
+            worker: Worker::start(destination(receiver)?, audio, move |q| {
+                capture(q.map(|samples| audio::Source { samples, device }), monitor)
+            }),
             view: None,
         });
     }
@@ -437,6 +472,23 @@ fn show_devices(
     RECEIVERS.set(devices);
     selector.SetSelectedIndex(index)
 }
+thread_local! {
+    static MANUAL_IP: std::cell::Cell<Option<Ipv4Addr>> = const { std::cell::Cell::new(None) };
+}
+
+fn apply_ip(input: &TextBox, error: &TextBlock, popup: &FlyoutBase) -> windows::core::Result<()> {
+    match discovery::manual_ip(&input.Text()?.to_string()) {
+        Ok(ip) => {
+            MANUAL_IP.set(ip);
+            popup.Hide()
+        }
+        Err(msg) => {
+            error.SetText(HSTRING::from(msg))?;
+            visible(error, true)
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--driver-license")) {
@@ -511,18 +563,20 @@ pub fn run() -> Result<()> {
         if !displays.is_empty() {
             monitor.SetSelectedIndex(0)?;
         }
-        let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
-        show_devices(&selector, &empty, vec![])?;
         let share: SplitButton = root.FindName(HSTRING::from("Share"))?.cast()?;
         let flyout = share.Flyout()?;
-        let with_audio: MenuFlyoutItem = flyout.cast::<MenuFlyout>()?.Items()?.GetAt(0)?.cast()?;
-        let menu_width = {
-            let share = share.cast::<FrameworkElement>()?;
-            let item = with_audio.cast::<FrameworkElement>()?;
-            flyout.Opening(EventHandler::new(move |_, _| {
-                item.SetWidth(share.ActualWidth()?)
-            }))?
-        };
+        let source: Selector = root.FindName(HSTRING::from("AudioSource"))?.cast()?;
+        let with_audio: ButtonBase = root.FindName(HSTRING::from("WithAudio"))?.cast()?;
+        let outputs = audio::devices();
+        let items = source.cast::<ItemsControl>()?.Items()?;
+        for label in std::iter::once("System default").chain(outputs.iter().map(|(_, s)| s.as_str())) {
+            items.Append(windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from(label),
+            )?)?;
+        }
+        source.SetSelectedIndex(0)?;
+        let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
+        show_devices(&selector, &empty, vec![])?;
         let button: ButtonBase = root.FindName(HSTRING::from("Action"))?.cast()?;
         let stop_button: ButtonBase = root.FindName(HSTRING::from("Stop"))?.cast()?;
         let status: TextBlock = root.FindName(HSTRING::from("Status"))?.cast()?;
@@ -532,6 +586,49 @@ pub fn run() -> Result<()> {
         let send: ToggleButton = root.FindName(HSTRING::from("Send"))?.cast()?;
         let receive: ToggleButton = root.FindName(HSTRING::from("Receive"))?.cast()?;
         let hint: TextBlock = root.FindName(HSTRING::from("Hint"))?.cast()?;
+        let add_ip: Button = root.FindName(HSTRING::from("AddByIP"))?.cast()?;
+        let popup = add_ip.Flyout()?;
+        let manual: TextBox = root.FindName(HSTRING::from("ManualIP"))?.cast()?;
+        let error: TextBlock = root.FindName(HSTRING::from("IPError"))?.cast()?;
+        let apply: ButtonBase = root.FindName(HSTRING::from("ApplyIP"))?.cast()?;
+        let cancel: ButtonBase = root.FindName(HSTRING::from("CancelIP"))?.cast()?;
+        let opened = {
+            let input = manual.clone();
+            let error = error.clone();
+            popup.Opened(EventHandler::new(move |_, _| {
+                visible(&error, false)?;
+                let text = MANUAL_IP.get().map(|ip| ip.to_string()).unwrap_or_default();
+                input.SetText(HSTRING::from(text))?;
+                input.cast::<Control>()?.Focus(FocusState::Programmatic)?;
+                input.SelectAll()
+            }))?
+        };
+        let submit = {
+            let popup = popup.clone();
+            let input = manual.clone();
+            let error = error.clone();
+            apply.Click(RoutedEventHandler::new(move |_, _| apply_ip(&input, &error, &popup)))?
+        };
+        let dismiss = {
+            let popup = popup.clone();
+            cancel.Click(RoutedEventHandler::new(move |_, _| popup.Hide()))?
+        };
+        let input_element = manual.cast::<UIElement>()?;
+        let key = {
+            let popup = popup.clone();
+            input_element.KeyDown(KeyEventHandler::new(move |_, args| {
+                use windows::System::VirtualKey;
+                if let Some(args) = args {
+                    match args.Key()? {
+                        VirtualKey::Enter => apply_ip(&manual, &error, &popup)?,
+                        VirtualKey::Escape => popup.Hide()?,
+                        _ => return Ok(()),
+                    }
+                    args.SetHandled(true)?;
+                }
+                Ok(())
+            }))?
+        };
         let update = {
             let receive = receive.clone();
             let selector = selector.clone();
@@ -544,6 +641,7 @@ pub fn run() -> Result<()> {
             move |active: bool, msg: &str| -> windows::core::Result<()> {
                 let rx = receive.IsChecked()?.Value()?;
                 visible(&picker_box, !rx)?;
+                add_ip.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&monitor, !rx)?;
                 monitor.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&share, !rx && !active)?;
@@ -593,7 +691,20 @@ pub fn run() -> Result<()> {
                 }
                 Some((receiver, *id))
             };
-            match start(target, include_audio, theme_root.ActualTheme()?) {
+            let device = if include_audio && !rx {
+                match source.SelectedIndex()? {
+                    0 => None,
+                    index => {
+                        let Some((device, _)) = outputs.get((index - 1) as usize) else {
+                            return refresh(false, "Select an audio output to capture");
+                        };
+                        Some(device.clone())
+                    }
+                }
+            } else {
+                None
+            };
+            match start(target, include_audio, device, theme_root.ActualTheme()?) {
                 Ok(stream) => {
                     STATE.set(Some(stream));
                     refresh(
@@ -619,7 +730,10 @@ pub fn run() -> Result<()> {
             }),
         )?;
         let audible = perform.clone();
-        let sound_click = with_audio.Click(RoutedEventHandler::new(move |_, _| audible(true)))?;
+        let sound_click = with_audio.Click(RoutedEventHandler::new(move |_, _| {
+            flyout.Hide()?;
+            audible(true)
+        }))?;
         let start = perform.clone();
         let token = button.Click(RoutedEventHandler::new(move |_, _| start(false)))?;
         let stop_token = stop_button.Click(RoutedEventHandler::new(move |_, _| perform(false)))?;
@@ -667,8 +781,10 @@ pub fn run() -> Result<()> {
                 if send.IsChecked()?.Value()? && send.cast::<Control>()?.IsEnabled()? {
                     if Instant::now() >= refresh_at {
                         refresh_at = Instant::now() + config::UI_REFRESH;
-                        if let Some(devices) = browser.as_mut().and_then(discovery::Browser::poll) {
-                            show_devices(&selector, &empty, devices)?;
+                        if let Some(browser) = &mut browser {
+                            if let Some(devices) = browser.poll(MANUAL_IP.get()) {
+                                show_devices(&selector, &empty, devices)?;
+                            }
                         }
                     }
                     let ready = selected_target(&selector)?.is_some();
@@ -701,7 +817,10 @@ pub fn run() -> Result<()> {
         receive.RemoveChecked(checked)?;
         receive.RemoveUnchecked(unchecked)?;
         share.RemoveClick(share_click)?;
-        flyout.RemoveOpening(menu_width)?;
+        popup.RemoveOpened(opened)?;
+        input_element.RemoveKeyDown(key)?;
+        apply.RemoveClick(submit)?;
+        cancel.RemoveClick(dismiss)?;
         with_audio.RemoveClick(sound_click)?;
         button.RemoveClick(token)?;
         stop_button.RemoveClick(stop_token)?;

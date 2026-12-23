@@ -1,4 +1,4 @@
-//! A sender broadcasts a small query. Ready receivers reply directly to its
+//! A sender broadcasts or unicasts a small query. Ready receivers reply to its
 //! ephemeral port. The destination comes from the packet source, never its body.
 use crate::config::{
     DISCOVERY_INTERVAL as PERIOD, DISCOVERY_PORT as PORT, RECEIVER_TTL as TTL, STREAM_PORT,
@@ -27,12 +27,31 @@ fn is_query(packet: &[u8]) -> bool {
     })
 }
 
+pub fn allowed(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_loopback()
+        || matches!(ip.octets(), [100, 64..=127, _, _])
+}
+
+pub fn manual_ip(text: &str) -> Result<Option<Ipv4Addr>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse()
+        .ok()
+        .filter(|&ip| allowed(ip))
+        .map(Some)
+        .ok_or("Enter a local or VPN IPv4 address.")
+}
+
 fn local(addr: SocketAddr) -> Option<Ipv4Addr> {
     let SocketAddr::V4(addr) = addr else {
         return None;
     };
     let ip = *addr.ip();
-    (ip.is_private() || ip.is_link_local() || ip.is_loopback()).then_some(ip)
+    allowed(ip).then_some(ip)
 }
 fn name(value: &str) -> String {
     value
@@ -168,13 +187,36 @@ impl Browser {
             peers: BTreeMap::new(),
         })
     }
-    pub fn poll(&mut self) -> Option<Devices> {
+    fn search(&self, manual: Option<Ipv4Addr>, port: u16) {
+        let packet = query(VERSION);
+        let send = |ip: Ipv4Addr| {
+            let _ = self.socket.send_to(&packet, (ip, port));
+        };
+        if let Some(ip) = manual {
+            send(ip);
+        }
+        let mut sent = false;
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for interface in interfaces {
+                let if_addrs::IfAddr::V4(addr) = interface.addr else {
+                    continue;
+                };
+                if !addr.ip.is_loopback() && u32::from(addr.netmask) < 0xffff_fffe {
+                    if let Some(ip) = addr.broadcast {
+                        send(ip);
+                        sent = true;
+                    }
+                }
+            }
+        }
+        if !sent {
+            send(Ipv4Addr::BROADCAST);
+        }
+    }
+    pub fn poll(&mut self, manual: Option<Ipv4Addr>) -> Option<Devices> {
         let now = Instant::now();
         if self.last.is_none_or(|t| now.duration_since(t) >= PERIOD) {
-            let _ = self.socket.send_to(
-                &query(VERSION),
-                SocketAddrV4::new(Ipv4Addr::BROADCAST, PORT),
-            );
+            self.search(manual, PORT);
             self.last = Some(now);
         }
         self.collect(now, PORT)
@@ -205,14 +247,61 @@ impl Browser {
                 .is_none_or(|(old, _)| *old != announcement);
             self.peers.insert(ip, (announcement, now));
         }
-        changed.then(|| {
-            self.peers
-                .iter()
-                .map(|(ip, (announcement, _))| announcement.device(*ip))
-                .collect()
-        })
+        changed.then(|| self.devices())
+    }
+
+    fn devices(&self) -> Devices {
+        self.peers
+            .iter()
+            .map(|(ip, (announcement, _))| announcement.device(*ip))
+            .collect()
     }
 }
+#[test]
+fn vpn_addresses() {
+    assert_eq!(manual_ip(" "), Ok(None));
+    for ip in ["100.64.0.0", "100.127.255.255", "10.1.2.3", "169.254.1.1"] {
+        let addr = ip.parse::<Ipv4Addr>().unwrap();
+        assert_eq!(manual_ip(ip), Ok(Some(addr)));
+        assert_eq!(local((addr, PORT).into()), Some(addr));
+    }
+    for ip in ["100.63.255.255", "100.128.0.0", "8.8.8.8", "::1", "10.1.2"] {
+        assert!(manual_ip(ip).is_err());
+    }
+}
+
+#[test]
+fn receiver_addresses_remain_individually_selectable() {
+    let mut client = Browser::new().unwrap();
+    let now = Instant::now();
+    let lan = Ipv4Addr::new(10, 0, 0, 1);
+    let vpn = Ipv4Addr::new(100, 64, 0, 1);
+    let other = Ipv4Addr::new(192, 168, 0, 1);
+    for (ip, key, seen) in [
+        (vpn, 1, now + PERIOD),
+        (lan, 1, now),
+        (other, 2, now + PERIOD),
+    ] {
+        let announcement = Announcement {
+            version: VERSION,
+            key: [key; 32],
+            label: "Office-PC".into(),
+        };
+        client.peers.insert(ip, (announcement, seen));
+    }
+    let addresses = |devices: Devices| {
+        devices
+            .into_iter()
+            .map(|device| *device.target.unwrap().addr.ip())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(addresses(client.devices()), [lan, vpn, other]);
+    assert_eq!(
+        addresses(client.collect(now + TTL, PORT).unwrap()),
+        [vpn, other]
+    );
+}
+
 #[test]
 fn discovery_cycle() {
     let mut server = Responder::bind(0, "Office-PC", &[7; 32]).unwrap();

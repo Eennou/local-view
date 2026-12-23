@@ -27,8 +27,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn destination(target: Target) -> Result<Target> {
     let ip = target.addr.ip();
-    if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
-        return Err("Use a local IPv4 address".into());
+    if !discovery::allowed(*ip) {
+        return Err("Use a local or VPN IPv4 address".into());
     }
     Ok(target)
 }
