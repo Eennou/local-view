@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Local View
+Comment=Share monitor and system audio between two computers
+Exec=local-view
+Icon=com.eennou.LocalView
+Categories=Network;Utility;
+StartupWMClass=com.eennou.LocalView

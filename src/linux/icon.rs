@@ -6,9 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const ID: &str = "io.localview.App";
+pub const ID: &str = "com.eennou.LocalView";
 const PNG: &[u8] = include_bytes!("../../assets/icons/linux.png");
-const DESKTOP: &str = include_str!("../../assets/io.localview.App.desktop");
+const DESKTOP: &str = include_str!("../../assets/com.eennou.LocalView.desktop");
 
 const GROUP: &str = "Desktop Entry";
 const MANAGED: &str = "X-LocalView-Generated";
@@ -135,8 +135,25 @@ fn is_generated(data: &str) -> bool {
     let (Ok(exe), Ok(icon)) = (entry.string(GROUP, "TryExec"), entry.string(GROUP, "Icon")) else {
         return false;
     };
-    desktop_entry(Path::new(exe.as_str()), Some(Path::new(icon.as_str())))
-        .is_ok_and(|generated| generated.as_str() == data)
+    desktop_entry(Path::new(exe.as_str()), Some(Path::new(icon.as_str()))).is_ok_and(|generated| {
+        if generated.as_str() == data {
+            return true;
+        }
+        // Launchers created before metadata was added are still ours to update.
+        let legacy = glib::KeyFile::new();
+        if legacy.load_from_data(&generated, glib::KeyFileFlags::NONE).is_err() {
+            return false;
+        }
+        if let Ok(version) = entry.string(GROUP, "X-LocalView-Version") {
+            legacy.set_string(GROUP, "X-LocalView-Version", &version);
+            if legacy.to_data().as_str() == data {
+                return true;
+            }
+        }
+        let _ = legacy.remove_key(GROUP, "Comment");
+        let _ = legacy.remove_key(GROUP, "X-LocalView-Version");
+        legacy.to_data().as_str() == data
+    })
 }
 
 fn set_file_icon(path: &Path, uri: &str) {
@@ -195,6 +212,7 @@ fn desktop_entry(executable: &Path, icon: Option<&Path>) -> Result<glib::GString
     command.push('"');
     let entry = glib::KeyFile::new();
     entry.load_from_data(DESKTOP, glib::KeyFileFlags::NONE)?;
+    entry.set_string(GROUP, "X-LocalView-Version", env!("CARGO_PKG_VERSION"));
     // Keep simple paths unquoted for launchers that split Exec on spaces.
     let simple = path
         .bytes()
@@ -221,7 +239,7 @@ fn desktop_entry(executable: &Path, icon: Option<&Path>) -> Result<glib::GString
 fn portable_cleanup_respects_install_and_user_files() {
     let root = glib::mkdtemp(std::env::temp_dir().join("lv-icons-XXXXXX")).unwrap();
     let source = root.join("test user/100%/local-view");
-    let file = root.join("applications/io.localview.App.desktop");
+    let file = root.join("applications/com.eennou.LocalView.desktop");
     let icon = icon_path(&root);
     let installed = root.join(ID).join("local-view");
     let run = || register_at(&root, &source, false).unwrap();

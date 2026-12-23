@@ -28,7 +28,36 @@ fn main() {
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc";
     let obj = out.join(if msvc { "app.res" } else { "app.o" });
     let manifest = if msvc { "" } else { "1 24 \"app.manifest\"\n" };
-    std::fs::write(&rc, format!("1 ICON \"{icon}\"\n{manifest}")).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let major = env!("CARGO_PKG_VERSION_MAJOR");
+    let minor = env!("CARGO_PKG_VERSION_MINOR");
+    let patch = env!("CARGO_PKG_VERSION_PATCH");
+    let description = env!("CARGO_PKG_DESCRIPTION");
+    std::fs::write(&rc, format!(r#"1 ICON "{icon}"
+{manifest}
+1 VERSIONINFO
+ FILEVERSION {major},{minor},{patch},0
+ PRODUCTVERSION {major},{minor},{patch},0
+ FILEOS 0x40004
+ FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Local View\0"
+            VALUE "Comments", "{description}\0"
+            VALUE "FileVersion", "{version}\0"
+            VALUE "ProductName", "Local View\0"
+            VALUE "ProductVersion", "{version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#)).unwrap();
     if msvc {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:app.manifest");
