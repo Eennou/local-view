@@ -61,6 +61,11 @@ BEGIN
 END
 "#)).unwrap();
     if msvc {
+        // Resolve these before windows 0.37's windows.lib can bind them to vertdll.dll.
+        println!("cargo:rustc-link-lib=synchronization");
+        for symbol in ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"] {
+            println!("cargo:rustc-link-arg=/INCLUDE:__imp_{symbol}");
+        }
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:app.manifest");
         let target = std::env::var("TARGET").unwrap();

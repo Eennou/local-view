@@ -19,14 +19,14 @@ Select **Virtual Display** before sharing to extend your desktop onto the receiv
 
 Before sharing, compare the eight-digit code below the receiver name with the code after its IP address on the sender. If they differ, do not share. Traffic is encrypted using Noise NK (X25519, ChaCha20-Poly1305, BLAKE2s). Any local sender can connect to an available receiver. Restarting the receiver generates a new key and requires reselecting it.
 
-Local View searches IPv4 subnets including virtual adapters every two seconds. If broadcast is unavailable (for example over a VPN), enter the receiver's IPv4 address in **Send**. Direct search runs automatically alongside discovery until you clear the field. Select the matching receiver and verify its code as usual.
+Local View searches IPv4 subnets including virtual adapters every two seconds. If broadcast is unavailable (for example over a VPN), choose **Send → Add by IP**, enter the receiver's IPv4 address and press Enter. Direct search continues alongside discovery. Reopen the form to replace the address or submit an empty field to stop direct search. Escape cancels edits. Select the matching receiver and verify its code as usual.
 
 Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback. Both peers must use private, link-local, loopback or shared (100.64.0.0/10) IPv4 addresses. Only allow trusted peers through your firewall, especially on shared networks.
 Compatible versions use features supported by both versions.
 
 ### Windows audio capture
 
-In **Send**, choose **Audio output to capture** before starting **Share Screen with audio**. **System default** uses the default playback device at the start of capture. To capture a specific output, pick the one playing your audio. This does not reroute sound or change Windows settings. Restart Local View to refresh the list after connecting a device.
+Open the arrow next to **Share Screen** and choose **Audio output to capture** before starting **Share Screen with audio**. **System default** uses the default playback device at the start of capture. The selection lasts until you close Local View. This does not reroute sound or change Windows settings. Restart Local View to refresh the list after connecting a device.
 
 ## Video
 

@@ -50,10 +50,25 @@
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
-      <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
-    <TextBlock Text="Receivers" FontWeight="SemiBold"/>
-    <TextBox Name="ManualIP" Grid.Row="2" PlaceholderText="Receiver IPv4 (optional, searches automatically)"/>
+    <Grid>
+      <TextBlock Text="Receivers" FontWeight="SemiBold" VerticalAlignment="Center"/>
+      <Button Name="AddByIP" Content="+ Add by IP" HorizontalAlignment="Right" Background="Transparent" BorderThickness="0" Foreground="{ThemeResource SystemControlHighlightAccentBrush}">
+        <Button.Flyout>
+          <Flyout Placement="Bottom">
+            <StackPanel Width="260" Spacing="10">
+              <TextBox Name="ManualIP" Header="Receiver IPv4" PlaceholderText="192.168.1.10"/>
+              <TextBlock Name="IPError" TextWrapping="Wrap" Visibility="Collapsed"/>
+              <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Button Name="ApplyIP" Content="Add" HorizontalAlignment="Stretch" Style="{ThemeResource AccentButtonStyle}"/>
+                <Button Name="CancelIP" Grid.Column="1" Content="Cancel" HorizontalAlignment="Stretch"/>
+              </Grid>
+            </StackPanel>
+          </Flyout>
+        </Button.Flyout>
+      </Button>
+    </Grid>
     <Border Grid.Row="1" BorderBrush="{ThemeResource SystemControlForegroundBaseLowBrush}" BorderThickness="1">
       <Grid>
         <ListView Name="Devices" SelectionMode="Single" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
@@ -68,13 +83,15 @@
   <StackPanel Grid.Row="2" Spacing="0">
     <TextBlock Name="Hint" TextLineBounds="Tight" Margin="0,4,0,8" TextWrapping="Wrap" Opacity="0.8"/>
     <ComboBox Name="Monitor" HorizontalAlignment="Stretch" Margin="0,4,0,4" PlaceholderText="Select a monitor"/>
-    <ComboBox Name="AudioSource" Header="Audio output to capture" HorizontalAlignment="Stretch" Margin="0,4,0,4"/>
     <TextBlock Name="Status" Margin="0,8,0,0" TextWrapping="Wrap" MaxLines="3" Visibility="Collapsed"/>
     <SplitButton Name="Share" Margin="0,8,0,0" Content="Share Screen" HorizontalAlignment="Stretch" IsEnabled="False">
       <SplitButton.Flyout>
-        <MenuFlyout>
-          <MenuFlyoutItem Text="Share Screen with audio" HorizontalContentAlignment="Center"/>
-        </MenuFlyout>
+        <Flyout Placement="Top">
+          <StackPanel Width="310" Spacing="12">
+            <ComboBox Name="AudioSource" Header="Audio output to capture" HorizontalAlignment="Stretch"/>
+            <Button Name="WithAudio" Content="Share Screen with audio" HorizontalAlignment="Stretch" Style="{ThemeResource AccentButtonStyle}"/>
+          </StackPanel>
+        </Flyout>
       </SplitButton.Flyout>
     </SplitButton>
     <Button Name="Action" Margin="0,8,0,0" HorizontalAlignment="Stretch" Content="Start Receiving" Visibility="Collapsed"/>

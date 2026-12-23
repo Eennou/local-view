@@ -29,11 +29,12 @@ use windows::{
     },
     UI::Xaml::{
         Controls::{
-            Control, ItemsControl, MenuFlyout, MenuFlyoutItem,
-            Primitives::{ButtonBase, Selector, ToggleButton},
+            Button, Control, ItemsControl,
+            Primitives::{ButtonBase, FlyoutBase, Selector, ToggleButton},
             SplitButton, SplitButtonClickEventArgs, TextBlock, TextBox,
         },
-        ElementTheme, FrameworkElement,
+        ElementTheme, FocusState, FrameworkElement,
+        Input::KeyEventHandler,
         Hosting::*,
         Markup::XamlReader,
         RoutedEventHandler, UIElement, Visibility,
@@ -471,6 +472,23 @@ fn show_devices(
     RECEIVERS.set(devices);
     selector.SetSelectedIndex(index)
 }
+thread_local! {
+    static MANUAL_IP: std::cell::Cell<Option<Ipv4Addr>> = const { std::cell::Cell::new(None) };
+}
+
+fn apply_ip(input: &TextBox, error: &TextBlock, popup: &FlyoutBase) -> windows::core::Result<()> {
+    match discovery::manual_ip(&input.Text()?.to_string()) {
+        Ok(ip) => {
+            MANUAL_IP.set(ip);
+            popup.Hide()
+        }
+        Err(msg) => {
+            error.SetText(HSTRING::from(msg))?;
+            visible(error, true)
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--driver-license")) {
@@ -522,7 +540,7 @@ pub fn run() -> Result<()> {
         if hwnd.0 == 0 {
             return Err(windows::core::Error::from_win32().into());
         }
-        size_client(hwnd, style, 434, 618);
+        size_client(hwnd, style, 434, 508);
         let host = DesktopWindowXamlSource::new()?;
         let native: IDesktopWindowXamlSourceNative2 = host.cast()?;
         native.AttachToWindow(hwnd)?;
@@ -545,7 +563,10 @@ pub fn run() -> Result<()> {
         if !displays.is_empty() {
             monitor.SetSelectedIndex(0)?;
         }
+        let share: SplitButton = root.FindName(HSTRING::from("Share"))?.cast()?;
+        let flyout = share.Flyout()?;
         let source: Selector = root.FindName(HSTRING::from("AudioSource"))?.cast()?;
+        let with_audio: ButtonBase = root.FindName(HSTRING::from("WithAudio"))?.cast()?;
         let outputs = audio::devices();
         let items = source.cast::<ItemsControl>()?.Items()?;
         for label in std::iter::once("System default").chain(outputs.iter().map(|(_, s)| s.as_str())) {
@@ -556,16 +577,6 @@ pub fn run() -> Result<()> {
         source.SetSelectedIndex(0)?;
         let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
         show_devices(&selector, &empty, vec![])?;
-        let share: SplitButton = root.FindName(HSTRING::from("Share"))?.cast()?;
-        let flyout = share.Flyout()?;
-        let with_audio: MenuFlyoutItem = flyout.cast::<MenuFlyout>()?.Items()?.GetAt(0)?.cast()?;
-        let menu_width = {
-            let share = share.cast::<FrameworkElement>()?;
-            let item = with_audio.cast::<FrameworkElement>()?;
-            flyout.Opening(EventHandler::new(move |_, _| {
-                item.SetWidth(share.ActualWidth()?)
-            }))?
-        };
         let button: ButtonBase = root.FindName(HSTRING::from("Action"))?.cast()?;
         let stop_button: ButtonBase = root.FindName(HSTRING::from("Stop"))?.cast()?;
         let status: TextBlock = root.FindName(HSTRING::from("Status"))?.cast()?;
@@ -575,14 +586,53 @@ pub fn run() -> Result<()> {
         let send: ToggleButton = root.FindName(HSTRING::from("Send"))?.cast()?;
         let receive: ToggleButton = root.FindName(HSTRING::from("Receive"))?.cast()?;
         let hint: TextBlock = root.FindName(HSTRING::from("Hint"))?.cast()?;
+        let add_ip: Button = root.FindName(HSTRING::from("AddByIP"))?.cast()?;
+        let popup = add_ip.Flyout()?;
         let manual: TextBox = root.FindName(HSTRING::from("ManualIP"))?.cast()?;
+        let error: TextBlock = root.FindName(HSTRING::from("IPError"))?.cast()?;
+        let apply: ButtonBase = root.FindName(HSTRING::from("ApplyIP"))?.cast()?;
+        let cancel: ButtonBase = root.FindName(HSTRING::from("CancelIP"))?.cast()?;
+        let opened = {
+            let input = manual.clone();
+            let error = error.clone();
+            popup.Opened(EventHandler::new(move |_, _| {
+                visible(&error, false)?;
+                let text = MANUAL_IP.get().map(|ip| ip.to_string()).unwrap_or_default();
+                input.SetText(HSTRING::from(text))?;
+                input.cast::<Control>()?.Focus(FocusState::Programmatic)?;
+                input.SelectAll()
+            }))?
+        };
+        let submit = {
+            let popup = popup.clone();
+            let input = manual.clone();
+            let error = error.clone();
+            apply.Click(RoutedEventHandler::new(move |_, _| apply_ip(&input, &error, &popup)))?
+        };
+        let dismiss = {
+            let popup = popup.clone();
+            cancel.Click(RoutedEventHandler::new(move |_, _| popup.Hide()))?
+        };
+        let input_element = manual.cast::<UIElement>()?;
+        let key = {
+            let popup = popup.clone();
+            input_element.KeyDown(KeyEventHandler::new(move |_, args| {
+                use windows::System::VirtualKey;
+                if let Some(args) = args {
+                    match args.Key()? {
+                        VirtualKey::Enter => apply_ip(&manual, &error, &popup)?,
+                        VirtualKey::Escape => popup.Hide()?,
+                        _ => return Ok(()),
+                    }
+                    args.SetHandled(true)?;
+                }
+                Ok(())
+            }))?
+        };
         let update = {
-            let manual = manual.clone();
-            let hint = hint.clone();
             let receive = receive.clone();
             let selector = selector.clone();
             let monitor = monitor.clone();
-            let source = source.clone();
             let share = share.clone();
             let button = button.clone();
             let stop_button = stop_button.clone();
@@ -591,10 +641,8 @@ pub fn run() -> Result<()> {
             move |active: bool, msg: &str| -> windows::core::Result<()> {
                 let rx = receive.IsChecked()?.Value()?;
                 visible(&picker_box, !rx)?;
-                manual.cast::<Control>()?.SetIsEnabled(!active)?;
+                add_ip.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&monitor, !rx)?;
-                visible(&source, !rx)?;
-                source.cast::<Control>()?.SetIsEnabled(!active)?;
                 monitor.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&share, !rx && !active)?;
                 visible(&button, rx && !active)?;
@@ -682,7 +730,10 @@ pub fn run() -> Result<()> {
             }),
         )?;
         let audible = perform.clone();
-        let sound_click = with_audio.Click(RoutedEventHandler::new(move |_, _| audible(true)))?;
+        let sound_click = with_audio.Click(RoutedEventHandler::new(move |_, _| {
+            flyout.Hide()?;
+            audible(true)
+        }))?;
         let start = perform.clone();
         let token = button.Click(RoutedEventHandler::new(move |_, _| start(false)))?;
         let stop_token = stop_button.Click(RoutedEventHandler::new(move |_, _| perform(false)))?;
@@ -731,17 +782,7 @@ pub fn run() -> Result<()> {
                     if Instant::now() >= refresh_at {
                         refresh_at = Instant::now() + config::UI_REFRESH;
                         if let Some(browser) = &mut browser {
-                            let mut result = Ok(());
-                            let devices = browser.poll(|| {
-                                let text = manual.Text().ok()?.to_string();
-                                let ip = discovery::manual_ip(&text);
-                                result = hint.SetText(HSTRING::from(
-                                    ip.err().unwrap_or_else(|| discovery::hint(false)),
-                                ));
-                                ip.ok().flatten()
-                            });
-                            result?;
-                            if let Some(devices) = devices {
+                            if let Some(devices) = browser.poll(MANUAL_IP.get()) {
                                 show_devices(&selector, &empty, devices)?;
                             }
                         }
@@ -776,7 +817,10 @@ pub fn run() -> Result<()> {
         receive.RemoveChecked(checked)?;
         receive.RemoveUnchecked(unchecked)?;
         share.RemoveClick(share_click)?;
-        flyout.RemoveOpening(menu_width)?;
+        popup.RemoveOpened(opened)?;
+        input_element.RemoveKeyDown(key)?;
+        apply.RemoveClick(submit)?;
+        cancel.RemoveClick(dismiss)?;
         with_audio.RemoveClick(sound_click)?;
         button.RemoveClick(token)?;
         stop_button.RemoveClick(stop_token)?;

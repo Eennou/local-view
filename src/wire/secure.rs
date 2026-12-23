@@ -62,7 +62,7 @@ impl Channel {
     pub fn send(&self, data: &[u8]) -> io::Result<()> {
         let n = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| io::Error::other("Noise counter exhausted"))?;
         let mut buf = [0; PACKET];
         buf[..8].copy_from_slice(&n.to_be_bytes());
