@@ -70,7 +70,7 @@
     <SplitButton Name="Share" Margin="0,8,0,0" Content="Share Screen" HorizontalAlignment="Stretch" IsEnabled="False">
       <SplitButton.Flyout>
         <MenuFlyout>
-          <MenuFlyoutItem Text="Share Screen with audio"/>
+          <MenuFlyoutItem Text="Share Screen with audio" HorizontalContentAlignment="Center"/>
         </MenuFlyout>
       </SplitButton.Flyout>
     </SplitButton>

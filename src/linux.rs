@@ -494,7 +494,10 @@ pub fn run() -> Result<()> {
         share.add_css_class("suggested-action");
         let with_audio = gtk::Button::with_label("Share Screen with audio");
         with_audio.add_css_class("flat");
-        let popover = gtk::Popover::builder().child(&with_audio).build();
+        let popover = gtk::Popover::builder()
+            .halign(gtk::Align::End)
+            .child(&with_audio)
+            .build();
         let menu = gtk::MenuButton::builder()
             .icon_name("pan-down-symbolic")
             .popover(&popover)
