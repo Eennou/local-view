@@ -1,6 +1,5 @@
-use super::{shrink, Picture};
-use crate::{video, Frame, Result};
-use fast_image_resize::Resizer;
+use super::{scale::Scaler, Picture};
+use crate::{video, Result};
 use std::{
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -73,52 +72,15 @@ fn decode(
     status: &AtomicU8,
     frames: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
-    let mut resizer = Resizer::new();
+    let mut scaler = Scaler::default();
     let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let out = delivered.clone();
     let mut output = move |out_frame: video::Picture| {
         if (out_frame.width, out_frame.height) != format.size {
             return;
         }
-        let video::Picture {
-            width,
-            height,
-            nv12,
-        } = out_frame;
-        let n = width as usize * height as usize;
-        if n > 8192 * 4320 || nv12.len() < n + n / 2 {
-            return;
-        }
-        let (y_plane, uv_plane) = nv12.split_at(n);
-        let image = yuv::YuvBiPlanarImage {
-            width,
-            height,
-            y_stride: width,
-            uv_stride: width,
-            y_plane,
-            uv_plane,
-        };
-        let mut bgra = vec![0; n * 4];
-        if yuv::yuv_nv12_to_bgra(
-            &image,
-            &mut bgra,
-            width * 4,
-            yuv::YuvRange::Limited,
-            yuv::YuvStandardMatrix::Bt709,
-            yuv::YuvConversionMode::Balanced,
-        )
-        .is_ok()
-        {
-            let bounds = picture.lock().unwrap().bounds;
-            let frame = shrink(
-                &mut resizer,
-                Frame {
-                    width,
-                    height,
-                    bgra,
-                },
-                bounds,
-            );
+        let bounds = picture.lock().unwrap().bounds;
+        if let Some(frame) = scaler.convert(&out_frame.nv12, format.size, bounds) {
             picture.lock().unwrap().publish(frame);
             out.store(true, Ordering::Relaxed);
         }
