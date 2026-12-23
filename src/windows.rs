@@ -19,6 +19,7 @@ use windows::{
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE},
         System::{
             LibraryLoader::GetModuleHandleW,
+            Threading::GetCurrentThreadId,
             WinRT::{Xaml::*, *},
         },
         UI::{
@@ -38,6 +39,44 @@ use windows::{
         RoutedEventHandler, UIElement, Visibility,
     },
 };
+
+// XAML briefly shows its unowned CoreWindow while starting. Mark only that
+// internal window as a tool window before it can appear on the taskbar.
+unsafe extern "system" fn xaml_window_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HCBT_CREATEWND as i32 {
+        let hwnd = HWND(w.0 as isize);
+        let mut class = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class) as usize;
+        let create = &*(l.0 as *const CBT_CREATEWNDW);
+        let name = (*create.lpcs).lpszName;
+        if class[..len].iter().copied().eq("Windows.UI.Core.CoreWindow".encode_utf16())
+            && !name.is_null()
+            && (name.0 as usize) > 0xffff
+            && "DesktopWindowXamlSource\0"
+                .encode_utf16()
+                .enumerate()
+                .all(|(i, ch)| *name.0.add(i) == ch)
+        {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongW(
+                hwnd,
+                GWL_EXSTYLE,
+                ((style | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0) as i32,
+            );
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, w, l)
+}
+
+struct XamlWindowHook(HHOOK);
+
+impl Drop for XamlWindowHook {
+    fn drop(&mut self) {
+        unsafe {
+            UnhookWindowsHookEx(self.0);
+        }
+    }
+}
 
 struct Desktop {
     screen: HDC,
@@ -411,7 +450,14 @@ pub fn run() -> Result<()> {
     video::warm_up();
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
+        let hook = XamlWindowHook(SetWindowsHookExW(
+            WH_CBT,
+            Some(xaml_window_hook),
+            None,
+            GetCurrentThreadId(),
+        )?);
         let _manager = WindowsXamlManager::InitializeForCurrentThread()?;
+        drop(hook);
         let instance = GetModuleHandleW(None)?;
         let title = "Local View\0".encode_utf16().collect::<Vec<_>>();
         let name = windows::core::PCWSTR(title.as_ptr());
