@@ -6,9 +6,8 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    net::UdpSocket,
     rc::Rc,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -25,21 +24,28 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn new(socket: UdpSocket, tag: Tag, format: Format) -> Result<Self> {
+    pub fn new(socket: &Arc<wire::Channel>, tag: Tag, format: Format) -> Result<Self> {
         let (input, frames) = mpsc::sync_channel::<Input>(1);
         let (ready, startup) = mpsc::sync_channel(1);
+        let output = socket.clone();
         let worker = thread::spawn(move || {
-            encode(socket, tag, format, frames, ready).map_err(|e| e.to_string())
+            encode(output, tag, format, frames, ready).map_err(|e| e.to_string())
         });
         let mut sender = Self {
             input: Some(input),
             worker: Some(worker),
         };
-        if startup.recv().is_err() {
-            sender.finish()?;
-            return Err("Encoder stopped during startup".into());
+        // Driver initialization can take longer than the receiver's idle timeout.
+        loop {
+            match startup.recv_timeout(crate::config::HEARTBEAT_INTERVAL) {
+                Ok(()) => return Ok(sender),
+                Err(mpsc::RecvTimeoutError::Timeout) => socket.send(&tag.signal(wire::HELLO))?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    sender.finish()?;
+                    return Err("Encoder stopped during startup".into());
+                }
+            }
         }
-        Ok(sender)
     }
     pub fn submit(&mut self, nv12: &[u8], pts: u64, key: bool, bitrate: u32) -> Result<bool> {
         match self.input.as_ref().unwrap().try_send(Input {
@@ -71,7 +77,7 @@ impl Drop for Sender {
 }
 
 fn encode(
-    socket: UdpSocket,
+    socket: Arc<wire::Channel>,
     tag: Tag,
     format: Format,
     frames: mpsc::Receiver<Input>,

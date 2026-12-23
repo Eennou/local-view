@@ -4,16 +4,12 @@ use crate::{
     wire::{
         self,
         media::{Assembly, Part},
-        Tag,
+        Channel, Tag,
     },
 };
-use std::{
-    net::{SocketAddr, UdpSocket},
-    time::Instant,
-};
+use std::time::Instant;
 
 pub struct Session {
-    peer: SocketAddr,
     pub tag: Tag,
     pub format: Format,
     decoder: Decoder,
@@ -24,9 +20,8 @@ pub struct Session {
     sync: Sync,
 }
 impl Session {
-    pub fn new(peer: SocketAddr, tag: Tag, format: Format, picture: Picture) -> Self {
+    pub fn new(tag: Tag, format: Format, picture: Picture) -> Self {
         Self {
-            peer,
             tag,
             format,
             decoder: Decoder::new(picture, format),
@@ -39,11 +34,11 @@ impl Session {
     }
     // Send the decision as soon as the worker completes. Echo it on
     // repeated offers in case the original response was lost.
-    pub fn reply(&mut self, socket: &UdpSocket, repeat: bool) {
+    pub fn reply(&mut self, socket: &Channel, repeat: bool) {
         if let Some(ready) = self.decoder.ready() {
             if repeat || self.reported != Some(ready) {
                 let kind = if ready { wire::ACCEPT } else { wire::REJECT };
-                let _ = socket.send_to(&self.tag.proposal(kind, self.format), self.peer);
+                let _ = socket.send(&self.tag.proposal(kind, self.format));
                 self.reported = Some(ready);
             }
         }
@@ -51,12 +46,11 @@ impl Session {
     pub fn accepted(&self) -> bool {
         self.reported == Some(true)
     }
-    pub fn allows(&self, peer: SocketAddr, tag: Tag) -> bool {
-        self.peer == peer
-            && self.tag.session == tag.session
+    pub fn allows(&self, tag: Tag) -> bool {
+        self.tag.session == tag.session
             && tag.generation.wrapping_sub(self.tag.generation) <= i32::MAX as u32
     }
-    pub fn video(&mut self, b: &[u8], socket: &UdpSocket) {
+    pub fn video(&mut self, b: &[u8], socket: &Channel) {
         let (part, gap) = self.video.push(b);
         if matches!(part, Part::Ignore) {
             return;
@@ -68,7 +62,7 @@ impl Session {
                 self.decoder.submit(frame)
             })
         {
-            let _ = socket.send_to(&self.tag.signal(wire::REFRESH), self.peer);
+            let _ = socket.send(&self.tag.signal(wire::REFRESH));
         }
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use std::net::UdpSocket;
+use std::net::{SocketAddrV4, UdpSocket};
 
 #[test]
 #[ignore = "H.264 encode and decode integration test"]
@@ -45,7 +45,9 @@ fn roundtrip(detailed: bool, codec: video::Codec) {
                     continue;
                 };
                 if from == addr.into() {
-                    requested |= packet[..n].starts_with(wire::REFRESH);
+                    // Encrypted REFRESH is 12 bytes plus the counter and tag.
+                    assert!(!packet[..n].starts_with(wire::REFRESH));
+                    requested |= dropped && n == 36;
                     proxy.send_to(&packet[..n], sender.unwrap()).unwrap();
                 } else {
                     sender = Some(from);
@@ -62,9 +64,15 @@ fn roundtrip(detailed: bool, codec: video::Codec) {
     });
     let addr = if detailed { relay_addr } else { addr };
     let out = picture.clone();
+    let identity = wire::Identity::new().unwrap();
+    let addr = Target {
+        addr,
+        key: identity.public,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
-        receive::receive(socket, out, &flag, |q| Ok(tx.send(q)?)).map_err(|e| e.to_string())
+        receive::receive(socket, identity, out, &flag, |q| Ok(tx.send(q)?))
+            .map_err(|e| e.to_string())
     });
     let mut sender = Worker::start_with(addr, true, video::Codecs(codec as u8), move |samples| {
         let q = samples.unwrap();
@@ -163,9 +171,15 @@ fn negotiate_and_resize() {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let out = picture.clone();
+    let identity = wire::Identity::new().unwrap();
+    let addr = Target {
+        addr,
+        key: identity.public,
+    };
     let (audio_tx, audio_rx) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
-        receive::receive(socket, out, &flag, |q| Ok(audio_tx.send(q)?)).map_err(|e| e.to_string())
+        receive::receive(socket, identity, out, &flag, |q| Ok(audio_tx.send(q)?))
+            .map_err(|e| e.to_string())
     });
     let large = Arc::new(AtomicBool::new(false));
     let resize = large.clone();

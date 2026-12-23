@@ -167,7 +167,7 @@ fn toggle_fullscreen(win: &gtk::Window) {
     }
 }
 
-fn viewer_window(pic: &gtk::Picture) -> gtk::Window {
+fn viewer_window(pic: &gtk::Picture, code: &str) -> gtk::Window {
     let stage = gtk::Overlay::new();
     stage.add_css_class("lv-video");
     stage.set_child(Some(pic));
@@ -179,6 +179,7 @@ fn viewer_window(pic: &gtk::Picture) -> gtk::Window {
     let name = gtk::Label::new(Some(discovery::receiver_name()));
     name.add_css_class("lv-host");
     waiting.append(&name);
+    waiting.append(&gtk::Label::new(Some(code)));
     stage.add_overlay(&waiting);
     pic.connect_paintable_notify(move |p| waiting.set_visible(p.paintable().is_none()));
     let win = gtk::Window::builder()
@@ -246,12 +247,12 @@ fn virtual_size((w, h): (u32, u32)) -> (u32, u32) {
     (side(w), side(h))
 }
 
-async fn start(addr: Option<SocketAddrV4>, audio: bool, virtual_display: bool) -> Result<Stream> {
+async fn start(addr: Option<Target>, audio: bool, virtual_display: bool) -> Result<Stream> {
     let Some(addr) = addr else {
         let frames = receive::Picture::default();
-        let worker = receive::listen(frames.clone())?;
+        let (worker, code) = receive::listen(frames.clone())?;
         let pic = gtk::Picture::new();
-        let win = viewer_window(&pic);
+        let win = viewer_window(&pic, &code);
         if let Some(app) = gtk::gio::Application::default().and_downcast::<gtk::Application>() {
             win.set_application(Some(&app));
         }
@@ -327,7 +328,7 @@ fn init_adwaita() -> bool {
     .is_some()
 }
 
-fn selected_ip(list: &gtk::ListBox, devices: &discovery::Devices) -> Option<Ipv4Addr> {
+fn selected_target(list: &gtk::ListBox, devices: &discovery::Devices) -> Option<Target> {
     let index = list.selected_row()?.index();
     devices.get(index as usize).map(|d| d.0)
 }
@@ -337,22 +338,22 @@ fn show_devices(
     previous: &mut discovery::Devices,
     devices: discovery::Devices,
 ) {
-    let selected = selected_ip(list, previous);
+    let selected = selected_target(list, previous);
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
-    for (ip, name) in &devices {
+    for (target, caption) in &devices {
         let label = gtk::Label::builder()
-            .label(format!("{name} · {ip}"))
+            .label(caption.as_str())
             .xalign(0.)
             .margin_start(12)
             .margin_end(12)
             .height_request(38)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .ellipsize(gtk::pango::EllipsizeMode::Start)
             .build();
         let row = gtk::ListBoxRow::builder().child(&label).build();
         list.append(&row);
-        if Some(*ip) == selected {
+        if Some(*target) == selected {
             list.select_row(Some(&row));
         }
     }
@@ -589,10 +590,10 @@ pub fn run() -> Result<()> {
             let url = if receiving {
                 None
             } else {
-                let Some(ip) = selected_ip(&list, &devices.borrow()) else {
+                let Some(receiver) = selected_target(&list, &devices.borrow()) else {
                     return;
                 };
-                Some(match destination(ip) {
+                Some(match destination(receiver) {
                     Ok(url) => url,
                     Err(e) => {
                         refresh(false, &e.to_string());

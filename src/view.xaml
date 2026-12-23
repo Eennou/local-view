@@ -54,7 +54,11 @@
     <TextBlock Text="Receivers" FontWeight="SemiBold"/>
     <Border Grid.Row="1" BorderBrush="{ThemeResource SystemControlForegroundBaseLowBrush}" BorderThickness="1">
       <Grid>
-        <ListView Name="Devices" SelectionMode="Single" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+        <ListView Name="Devices" SelectionMode="Single" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListView.ItemTemplate>
+            <DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,6"/></DataTemplate>
+          </ListView.ItemTemplate>
+        </ListView>
         <TextBlock Name="Empty" Text="Searching for receivers…" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.7" IsHitTestVisible="False"/>
       </Grid>
     </Border>

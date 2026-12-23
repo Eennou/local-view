@@ -3,6 +3,7 @@
 use crate::config::{
     DISCOVERY_INTERVAL as PERIOD, DISCOVERY_PORT as PORT, RECEIVER_TTL as TTL, STREAM_PORT,
 };
+use crate::wire::{fingerprint, Target};
 use std::{
     collections::BTreeMap,
     io,
@@ -10,8 +11,8 @@ use std::{
     time::Instant,
 };
 static QUERY: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("LocalView/3 discover UDP {STREAM_PORT}"));
-const REPLY: &[u8] = b"LocalView/3 ready ";
+    std::sync::LazyLock::new(|| format!("LocalView/4 discover UDP {STREAM_PORT}"));
+const REPLY: &[u8] = b"LocalView/4 ready ";
 
 fn local(addr: SocketAddr) -> Option<Ipv4Addr> {
     let SocketAddr::V4(addr) = addr else {
@@ -46,14 +47,15 @@ pub struct Responder {
     response: Vec<u8>,
 }
 impl Responder {
-    pub fn new() -> io::Result<Self> {
-        Self::bind(PORT, receiver_name())
+    pub fn new(key: &[u8; 32]) -> io::Result<Self> {
+        Self::bind(PORT, receiver_name(), key)
     }
-    fn bind(port: u16, host: &str) -> io::Result<Self> {
+    fn bind(port: u16, host: &str, key: &[u8; 32]) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
         socket.set_nonblocking(true)?;
         let label = name(host);
         let mut response = REPLY.to_vec();
+        response.extend_from_slice(key);
         response.extend(if label.is_empty() {
             b"Receiver".as_slice()
         } else {
@@ -62,7 +64,7 @@ impl Responder {
         Ok(Self { socket, response })
     }
     pub fn poll(&self, ready: bool) {
-        let mut buf = [0; 160];
+        let mut buf = [0; 192];
         for _ in 0..8 {
             let Ok((len, addr)) = self.socket.recv_from(&mut buf) else {
                 break;
@@ -74,7 +76,7 @@ impl Responder {
     }
 }
 
-pub type Devices = Vec<(Ipv4Addr, String)>;
+pub type Devices = Vec<(Target, String)>;
 pub fn hint(receiving: bool) -> &'static str {
     if receiving {
         "Press Start Receiving to make this device available to senders."
@@ -86,7 +88,7 @@ pub fn hint(receiving: bool) -> &'static str {
 pub struct Browser {
     socket: UdpSocket,
     last: Option<Instant>,
-    peers: BTreeMap<Ipv4Addr, (String, Instant)>,
+    peers: BTreeMap<Ipv4Addr, ([u8; 32], String, Instant)>,
 }
 impl Browser {
     pub fn new() -> io::Result<Self> {
@@ -113,9 +115,9 @@ impl Browser {
     fn collect(&mut self, now: Instant, port: u16) -> Option<Devices> {
         let before = self.peers.len();
         self.peers
-            .retain(|_, (_, seen)| now.duration_since(*seen) < TTL);
+            .retain(|_, (_, _, seen)| now.duration_since(*seen) < TTL);
         let mut changed = before != self.peers.len();
-        let mut buf = [0; 160];
+        let mut buf = [0; 192];
         for _ in 0..64 {
             let Ok((len, addr)) = self.socket.recv_from(&mut buf) else {
                 break;
@@ -124,10 +126,13 @@ impl Browser {
             if addr.port() != port || len == buf.len() {
                 continue;
             }
-            let Some(label) = buf[..len]
+            let Some((key, raw)) = buf[..len]
                 .strip_prefix(REPLY)
-                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|b| b.split_first_chunk::<32>())
             else {
+                continue;
+            };
+            let Ok(label) = std::str::from_utf8(raw) else {
                 continue;
             };
             if label.is_empty() || name(label) != label {
@@ -136,20 +141,27 @@ impl Browser {
             if self.peers.len() >= 64 && !self.peers.contains_key(&ip) {
                 continue;
             }
-            let old = self.peers.insert(ip, (label.to_owned(), now));
-            changed |= old.is_none_or(|(previous, _)| previous != label);
+            let old = self.peers.insert(ip, (*key, label.to_owned(), now));
+            changed |=
+                old.is_none_or(|(old_key, previous, _)| old_key != *key || previous != label);
         }
         changed.then(|| {
             self.peers
                 .iter()
-                .map(|(ip, (label, _))| (*ip, label.clone()))
+                .map(|(ip, (key, label, _))| {
+                    let target = Target {
+                        addr: SocketAddrV4::new(*ip, STREAM_PORT),
+                        key: *key,
+                    };
+                    (target, format!("{label} · {ip} · {}", fingerprint(key)))
+                })
                 .collect()
         })
     }
 }
 #[test]
 fn discovery_cycle() {
-    let server = Responder::bind(0, "Office-PC").unwrap();
+    let mut server = Responder::bind(0, "Office-PC", &[7; 32]).unwrap();
     let port = server.socket.local_addr().unwrap().port();
     let mut client = Browser::new().unwrap();
     let now = Instant::now();
@@ -165,10 +177,29 @@ fn discovery_cycle() {
     query(&client, true);
     assert_eq!(
         client.collect(now, port),
-        Some(vec![(Ipv4Addr::LOCALHOST, "Office-PC".into())])
+        Some(vec![(
+            Target {
+                addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, STREAM_PORT),
+                key: [7; 32]
+            },
+            format!("Office-PC · 127.0.0.1 · {}", fingerprint(&[7; 32]))
+        )])
     );
     query(&client, true);
     assert_eq!(client.collect(now + PERIOD, port), None);
+    server.response[REPLY.len()] = 8;
+    server
+        .socket
+        .send_to(
+            &server.response,
+            (
+                Ipv4Addr::LOCALHOST,
+                client.socket.local_addr().unwrap().port(),
+            ),
+        )
+        .unwrap();
+    let changed = client.collect(now + PERIOD, port).unwrap();
+    assert_eq!(changed[0].0.key[0], 8);
     assert_eq!(client.collect(now + TTL, port), None);
     assert_eq!(client.collect(now + TTL + PERIOD, port), Some(vec![]));
 }

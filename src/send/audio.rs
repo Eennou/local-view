@@ -1,7 +1,6 @@
 //! Audio pacing is independent of capture and video conversion.
 use crate::{config, wire, Result, Samples};
 use std::{
-    net::UdpSocket,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -27,7 +26,7 @@ fn next_deadline(previous: Instant, now: Instant) -> Instant {
 }
 
 impl Sender {
-    pub fn new(socket: UdpSocket, tag: wire::Tag, samples: Samples) -> Result<Self> {
+    pub fn new(socket: Arc<wire::Channel>, tag: wire::Tag, samples: Samples) -> Result<Self> {
         let mut encoder = opus::Encoder::new(
             config::AUDIO_RATE,
             opus::Channels::Stereo,
