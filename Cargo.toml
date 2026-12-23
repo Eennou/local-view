@@ -3,6 +3,7 @@ name = "local-view"
 version = "1.0.0"
 edition = "2021"
 description = "Share Screen and audio between two computers on a LAN"
+license = "GPL-3.0-only"
 
 [dependencies]
 blake2 = "0.11"
