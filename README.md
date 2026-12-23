@@ -17,14 +17,27 @@ On Windows x64 or ARM64(man, who are you??), select **Virtual Display** to exten
 
 Closing the player or pressing **Stop** tells the sender to stop. If you close the player while offline, stop sharing on the sender too.
 
-# !! **TRAFFIC IS UNENCRYPTED** !!
-Don't even think about using it on non-local or hostile networks. Well, I don't recommend even using it on local networks, but I am stupid enough to be ignorant. Nothing bad will not happen *probably*, but your stream will be seen by everyone. **Maybe I will add encryption later.**
+## Encryption
+
+**Start Receiving** creates a temporary receiver key. Compare the eight digits below the receiver name with the code after its IP address on the sender before sharing. All senders see the same code until you stop receiving. If the codes differ, do not share.
+
+Local View uses Noise NK (X25519, ChaCha20-Poly1305, BLAKE2s). Video, audio and control messages are encrypted and checked for tampering and replay. Reconnects use the selected receiver's full public key. Stopping and restarting the receiver generates a new key and requires reselecting it.
+
+Use a trusted LAN. Discovery exposes the device name, version and public key. The short code offers limited protection against deliberate impersonation. Any local sender can connect to an available receiver.
 
 ## Video and compatibility
 
-Use a **protocol v3 build on both computers**. Earlier versions use different discovery messages and MPEG-TS over RTP. They will not appear in the device list. Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback.
+Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback. The protocol version comes from the package version in [Cargo.toml](Cargo.toml). The first version is **1.0.0**.
 
-Local View tries **AV1 → H.265 (HEVC) → H.264** in that order to favor compression efficiency at the configured bitrate. Latency and frame rate depend on the driver, hardware, capture path and network. The sender shows the selected codec in its status line.
+- **Major** must match. Receivers with a different major appear as incompatible and cannot be used for sharing.
+- **Minor** adds backward-compatible features. Both devices use the lower minor, so 1.3.2 and 1.1.7 can use features through 1.1.
+- **Patch** covers compatible fixes and has no effect on feature availability.
+
+Discovery advertises the version for display and preliminary compatibility checks. Each connection and reconnect exchanges both versions inside the Noise handshake as three big-endian `u16` values. The resulting feature set applies to that channel. Audio, video and control packets carry no version field.
+
+For a new optional feature, declare its first supported minor in [wire/version.rs](src/wire/version.rs) and check `channel.supports(Feature::...)` on both send and receive paths. Keep the existing packet format for older peers. Check hardware capabilities separately.
+
+By default, Local View tries **AV1 → H.265 (HEVC) → H.264** in that order to favor compression efficiency at the configured bitrate. Change `VIDEO_CODEC_PRIORITY` in [config.rs](src/config.rs) and rebuild the sender to use a different order. Latency and frame rate depend on the driver, hardware, capture path and network. The sender shows the selected codec in its status line.
 
 For each codec, Local View tries Vulkan Video first where implemented. If initialization or processing fails it can retry with the platform backend. The sender opens one hardware encoder at the captured resolution and offers that format. The receiver checks its decoder and confirms the same format and dimensions before streaming starts. A failed encoder or decoder moves negotiation to the next candidate. If none works, sharing stops with an error. There is no software video fallback.
 
@@ -40,7 +53,7 @@ These are runtime candidates for progressive 8-bit 4:2:0 video (NV12). Only the 
 - The Linux fallback uses VA-API with `libva`, `libva-drm`, an accessible DRM render node and a compatible driver such as `intel-media-driver` on recent Intel hardware. The current `kodecs-vaapi` release supports AV1 encoding only. Its decoder creates the final VA context when the first picture arrives.
 - Hardware support can vary with resolution and alignment. On the available Windows GPU, Vulkan H.264 and H.265 encode/decode passed at 2560×1440, and AV1 decode passed at 320×240. This GPU does not provide Vulkan AV1 encoding, so that path still needs testing on supported hardware. Verify the selected codec, audio and frame delivery on your specific devices.
 
-Protocol v3 uses a private UDP format. Each video frame carries an Annex B access unit for H.264/H.265 or a low-overhead AV1 temporal unit. Opus packets have their own sequence numbers. Each reconnect or resolution change negotiates a fresh stream. After video loss or decoder queue overflow, playback resumes at a keyframe with its configuration headers.
+Local View uses a private UDP format. Each video frame carries an Annex B access unit for H.264/H.265 or a low-overhead AV1 temporal unit. Opus packets have their own sequence numbers. Each reconnect or resolution change negotiates a fresh stream. After video loss or decoder queue overflow, playback resumes at a keyframe with its configuration headers.
 
 Video fragments can arrive out of order within the current frame. The sender spreads large frames over short bursts. A keyframe request reduces the Vulkan encoder's bitrate, with gradual recovery after quiet periods; platform fallback encoders retain their configured bitrate. Audio runs on a separate sender thread, starts after a short buffer, and uses Opus in-band FEC and concealment when packets are missing. Video does not currently have forward error correction or a timed cross-frame reordering window.
 
@@ -63,11 +76,11 @@ Run `cargo run --release` from the project directory.
 
 Run `./local-view` directly. For GNOME to display **Local View** in the dock and application switcher, the portable app creates two temporary files under `$XDG_DATA_HOME` (normally `~/.local/share`).
 
-- `applications/io.localview.App.desktop`
-- `icons/hicolor/512x512/apps/io.localview.App.png`
+- `applications/com.eennou.LocalView.desktop`
+- `icons/hicolor/512x512/apps/com.eennou.LocalView.png`
 
 Local View removes these files on normal exit. After a crash or forced termination, they may remain until the next normal exit. GNOME may take a few seconds to refresh.
 
-For a permanent launcher, run `./local-view --install`. This copies the executable to `io.localview.App/local-view` under the same data directory. While that installation exists, portable launches keep its launcher and icon in place.
+For a permanent launcher, run `./local-view --install`. This copies the executable to `com.eennou.LocalView/local-view` under the same data directory. While that installation exists, portable launches keep its launcher and icon in place.
 
 Ports, timeouts and video settings are in [config.rs](src/config.rs).
