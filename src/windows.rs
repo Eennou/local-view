@@ -190,6 +190,7 @@ struct Active {
     worker: Worker,
     view: Option<View>,
 }
+const SHOW_RECEIVER: u32 = WM_APP + 1;
 fn start(target: Option<(Target, isize)>, audio: bool, theme: ElementTheme) -> Result<Active> {
     if let Some((receiver, monitor)) = target {
         return Ok(Active {
@@ -201,9 +202,6 @@ fn start(target: Option<(Target, isize)>, audio: bool, theme: ElementTheme) -> R
     let (worker, code) = receive::listen(picture.clone())?;
     viewer::CODE.set(code);
     let view = create_view(picture, theme)?;
-    unsafe {
-        ShowWindow(view.hwnd, SW_SHOW);
-    }
     Ok(Active {
         worker,
         view: Some(view),
@@ -559,7 +557,11 @@ pub fn run() -> Result<()> {
                         } else {
                             "Connecting…"
                         },
-                    )
+                    )?;
+                    if rx {
+                        PostMessageW(hwnd, SHOW_RECEIVER, WPARAM(0), LPARAM(0)).ok()?;
+                    }
+                    Ok(())
                 }
                 Err(e) => refresh(false, &e.to_string()),
             }
@@ -601,6 +603,14 @@ pub fn run() -> Result<()> {
         SetTimer(hwnd, 1, 16, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.hwnd == hwnd && msg.message == SHOW_RECEIVER {
+                STATE.with_borrow(|state| {
+                    if let Some(view) = state.as_ref().and_then(|active| active.view.as_ref()) {
+                        ShowWindow(view.hwnd, SW_SHOW);
+                    }
+                });
+                continue;
+            }
             // Viewer keys must not be consumed by the control panel's XAML island.
             if msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd).as_bool() {
                 TranslateMessage(&msg);
