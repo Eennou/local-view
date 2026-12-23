@@ -472,6 +472,10 @@ pub fn run() -> Result<()> {
             .child(&list)
             .build();
         picker_box.append(&scroll);
+        let manual = gtk::Entry::builder()
+            .placeholder_text("Receiver IPv4 (optional, searches automatically)")
+            .build();
+        picker_box.append(&manual);
         panel.append(&picker_box);
         let hint = gtk::Label::builder()
             .label(discovery::hint(false))
@@ -519,6 +523,7 @@ pub fn run() -> Result<()> {
         let state = Rc::new(RefCell::new(None::<Stream>));
         let rx = receive.downgrade();
         let update = {
+            let hint = hint.clone();
             let send = send.downgrade();
             let receive = receive.downgrade();
             let picker_box = picker_box.clone();
@@ -577,8 +582,14 @@ pub fn run() -> Result<()> {
                 .upgrade()
                 .is_some_and(|p| p.is_visible() && p.is_sensitive())
             {
-                if let Some(found) = browser.as_mut().and_then(discovery::Browser::poll) {
-                    show_devices(&list, &mut peers.borrow_mut(), found);
+                if let Some(browser) = &mut browser {
+                    if let Some(found) = browser.poll(|| {
+                        let ip = discovery::manual_ip(&manual.text());
+                        hint.set_text(ip.err().unwrap_or_else(|| discovery::hint(false)));
+                        ip.ok().flatten()
+                    }) {
+                        show_devices(&list, &mut peers.borrow_mut(), found);
+                    }
                 }
             }
             glib::ControlFlow::Continue

@@ -31,7 +31,7 @@ use windows::{
         Controls::{
             Control, ItemsControl, MenuFlyout, MenuFlyoutItem,
             Primitives::{ButtonBase, Selector, ToggleButton},
-            SplitButton, SplitButtonClickEventArgs, TextBlock,
+            SplitButton, SplitButtonClickEventArgs, TextBlock, TextBox,
         },
         ElementTheme, FrameworkElement,
         Hosting::*,
@@ -488,7 +488,7 @@ pub fn run() -> Result<()> {
         if hwnd.0 == 0 {
             return Err(windows::core::Error::from_win32().into());
         }
-        size_client(hwnd, style, 434, 508);
+        size_client(hwnd, style, 434, 550);
         let host = DesktopWindowXamlSource::new()?;
         let native: IDesktopWindowXamlSourceNative2 = host.cast()?;
         native.AttachToWindow(hwnd)?;
@@ -532,7 +532,10 @@ pub fn run() -> Result<()> {
         let send: ToggleButton = root.FindName(HSTRING::from("Send"))?.cast()?;
         let receive: ToggleButton = root.FindName(HSTRING::from("Receive"))?.cast()?;
         let hint: TextBlock = root.FindName(HSTRING::from("Hint"))?.cast()?;
+        let manual: TextBox = root.FindName(HSTRING::from("ManualIP"))?.cast()?;
         let update = {
+            let manual = manual.clone();
+            let hint = hint.clone();
             let receive = receive.clone();
             let selector = selector.clone();
             let monitor = monitor.clone();
@@ -544,6 +547,7 @@ pub fn run() -> Result<()> {
             move |active: bool, msg: &str| -> windows::core::Result<()> {
                 let rx = receive.IsChecked()?.Value()?;
                 visible(&picker_box, !rx)?;
+                manual.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&monitor, !rx)?;
                 monitor.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&share, !rx && !active)?;
@@ -667,8 +671,20 @@ pub fn run() -> Result<()> {
                 if send.IsChecked()?.Value()? && send.cast::<Control>()?.IsEnabled()? {
                     if Instant::now() >= refresh_at {
                         refresh_at = Instant::now() + config::UI_REFRESH;
-                        if let Some(devices) = browser.as_mut().and_then(discovery::Browser::poll) {
-                            show_devices(&selector, &empty, devices)?;
+                        if let Some(browser) = &mut browser {
+                            let mut result = Ok(());
+                            let devices = browser.poll(|| {
+                                let text = manual.Text().ok()?.to_string();
+                                let ip = discovery::manual_ip(&text);
+                                result = hint.SetText(HSTRING::from(
+                                    ip.err().unwrap_or_else(|| discovery::hint(false)),
+                                ));
+                                ip.ok().flatten()
+                            });
+                            result?;
+                            if let Some(devices) = devices {
+                                show_devices(&selector, &empty, devices)?;
+                            }
                         }
                     }
                     let ready = selected_target(&selector)?.is_some();

@@ -50,8 +50,10 @@
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
     <TextBlock Text="Receivers" FontWeight="SemiBold"/>
+    <TextBox Name="ManualIP" Grid.Row="2" PlaceholderText="Receiver IPv4 (optional, searches automatically)"/>
     <Border Grid.Row="1" BorderBrush="{ThemeResource SystemControlForegroundBaseLowBrush}" BorderThickness="1">
       <Grid>
         <ListView Name="Devices" SelectionMode="Single" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled">

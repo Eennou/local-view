@@ -19,7 +19,9 @@ Select **Virtual Display** before sharing to extend your desktop onto the receiv
 
 Before sharing, compare the eight-digit code below the receiver name with the code after its IP address on the sender. If they differ, do not share. Traffic is encrypted using Noise NK (X25519, ChaCha20-Poly1305, BLAKE2s). Any local sender can connect to an available receiver. Restarting the receiver generates a new key and requires reselecting it.
 
-Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback.
+Local View searches IPv4 subnets including virtual adapters every two seconds. If broadcast is unavailable (for example over a VPN), enter the receiver's IPv4 address in **Send**. Direct search runs automatically alongside discovery until you clear the field. Select the matching receiver and verify its code as usual.
+
+Allow UDP 5006 for discovery and UDP 5004 for streaming and feedback. Both peers must use private, link-local, loopback or shared (100.64.0.0/10) IPv4 addresses. Only allow trusted peers through your firewall, especially on shared networks.
 Compatible versions use features supported by both versions.
 
 ## Video

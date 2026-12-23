@@ -19,6 +19,7 @@ kodecs-h265 = "0.4.1"
 opus = "0.4"
 yuv = "0.8"
 socket2 = "0.6"
+if-addrs = { version = "0.13.4", features = ["link-local"] }
 
 [build-dependencies]
 cc = "1"
