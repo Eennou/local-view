@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::wire::{fingerprint, Target, Version, VERSION};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     time::Instant,
@@ -174,7 +174,6 @@ pub fn hint(receiving: bool) -> &'static str {
 pub struct Browser {
     socket: UdpSocket,
     last: Option<Instant>,
-    manual: Option<Ipv4Addr>,
     peers: BTreeMap<Ipv4Addr, (Announcement, Instant)>,
 }
 impl Browser {
@@ -185,7 +184,6 @@ impl Browser {
         Ok(Self {
             socket,
             last: None,
-            manual: None,
             peers: BTreeMap::new(),
         })
     }
@@ -221,10 +219,7 @@ impl Browser {
             self.search(manual, PORT);
             self.last = Some(now);
         }
-        let changed = self.manual != manual;
-        self.manual = manual;
         self.collect(now, PORT)
-            .or_else(|| changed.then(|| self.devices()))
     }
     fn collect(&mut self, now: Instant, port: u16) -> Option<Devices> {
         let before = self.peers.len();
@@ -256,13 +251,8 @@ impl Browser {
     }
 
     fn devices(&self) -> Devices {
-        // Keep per-address expiry, but show each receiver once, manual address first.
-        let preferred = self.manual.and_then(|ip| self.peers.get_key_value(&ip));
-        let mut seen = BTreeSet::new();
-        preferred
-            .into_iter()
-            .chain(&self.peers)
-            .filter(|(_, (announcement, _))| seen.insert(&announcement.key))
+        self.peers
+            .iter()
             .map(|(ip, (announcement, _))| announcement.device(*ip))
             .collect()
     }
@@ -281,7 +271,7 @@ fn vpn_addresses() {
 }
 
 #[test]
-fn multiple_interfaces_share_one_receiver() {
+fn receiver_addresses_remain_individually_selectable() {
     let mut client = Browser::new().unwrap();
     let now = Instant::now();
     let lan = Ipv4Addr::new(10, 0, 0, 1);
@@ -305,10 +295,7 @@ fn multiple_interfaces_share_one_receiver() {
             .map(|device| *device.target.unwrap().addr.ip())
             .collect::<Vec<_>>()
     };
-    assert_eq!(addresses(client.devices()), [lan, other]);
-    client.manual = Some(vpn);
-    assert_eq!(addresses(client.devices()), [vpn, other]);
-    client.manual = None;
+    assert_eq!(addresses(client.devices()), [lan, vpn, other]);
     assert_eq!(
         addresses(client.collect(now + TTL, PORT).unwrap()),
         [vpn, other]
