@@ -69,7 +69,9 @@ fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
     }
 }
 
-pub fn listen(picture: Picture) -> Result<Worker> {
+pub fn listen(picture: Picture) -> Result<(Worker, String)> {
+    let identity = wire::Identity::new()?;
+    let code = wire::fingerprint(&identity.public);
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, config::STREAM_PORT))?;
     // Keep IDR bursts queued while the driver submits the preceding frame.
     socket2::SockRef::from(&socket).set_recv_buffer_size(4 * 1024 * 1024)?;
@@ -77,17 +79,21 @@ pub fn listen(picture: Picture) -> Result<Worker> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let worker = thread::spawn(move || {
-        receive(socket, picture, &flag, platform::play).map_err(|e| e.to_string())
+        receive(socket, identity, picture, &flag, platform::play).map_err(|e| e.to_string())
     });
-    Ok(Worker {
-        updates: None,
-        worker: Some(worker),
-        stop,
-    })
+    Ok((
+        Worker {
+            updates: None,
+            worker: Some(worker),
+            stop,
+        },
+        code,
+    ))
 }
 
 pub(super) fn receive<P>(
     socket: UdpSocket,
+    identity: wire::Identity,
     picture: Picture,
     stop: &AtomicBool,
     play: impl Fn(Samples) -> Result<P>,
@@ -96,10 +102,11 @@ pub(super) fn receive<P>(
     let samples = Samples::default();
     let mut playback = None;
     let mut packet = [0; 65536];
+    let mut plain = [0; wire::media::MTU];
     let mut source: Option<Session> = None;
-    let mut last_peer = None;
+    let mut last_tag = None;
     let discovery = if socket.local_addr()?.port() == config::STREAM_PORT {
-        Some(discovery::Responder::new().map_err(|e| {
+        Some(discovery::Responder::new(&identity.public).map_err(|e| {
             format!(
                 "Cannot start receiver discovery on UDP {}: {e}",
                 config::DISCOVERY_PORT
@@ -108,19 +115,27 @@ pub(super) fn receive<P>(
     } else {
         None
     };
+    let mut server = wire::Server::new(socket, identity);
     while !stop.load(Ordering::Acquire) {
-        if source.as_ref().is_some_and(|s| s.last.elapsed() >= IDLE) {
+        let channel = server.active();
+        if channel.is_none() {
+            last_tag = None;
+        }
+        if source
+            .as_ref()
+            .is_some_and(|s| channel.is_none() || s.last.elapsed() >= IDLE)
+        {
             source = None;
             samples.lock().unwrap().clear();
             playback = None;
         }
-        if let Some(active) = &mut source {
-            active.reply(&socket, false);
+        if let (Some(active), Some(socket)) = (&mut source, channel) {
+            active.reply(socket, false);
         }
-        if let Some(server) = &discovery {
-            server.poll(source.is_none());
+        if let Some(responder) = &discovery {
+            responder.poll(channel.is_none());
         }
-        let (n, from) = match socket.recv_from(&mut packet) {
+        let (n, from) = match server.socket.recv_from(&mut packet) {
             Ok(v) => v,
             Err(e)
                 if matches!(
@@ -139,18 +154,21 @@ pub(super) fn receive<P>(
         if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
             continue;
         }
-        let b = &packet[..n];
+        let Some((socket, n)) = server.receive(from, &packet[..n], &mut plain) else {
+            continue;
+        };
+        let b = &plain[..n];
         let Some(tag) = wire::Tag::parse(b) else {
             continue;
         };
         if let Some(active) = &source {
-            if !active.allows(from, tag) {
+            if !active.allows(tag) {
                 continue;
             }
         }
         let proposal = wire::offer(b);
         if b == tag.signal(wire::HELLO) || proposal.is_some() {
-            last_peer = Some((from, tag));
+            last_tag = Some(tag);
             let (bounds, changed) = {
                 let p = picture.lock().unwrap();
                 (p.bounds, p.resized)
@@ -160,21 +178,21 @@ pub(super) fn receive<P>(
             } else {
                 bounds
             };
-            let _ = socket.send_to(&tag.view(view), from);
+            let _ = socket.send(&tag.view(view));
             let Some(format) = proposal else { continue };
             if source.as_ref().is_none_or(|s| s.tag != tag) {
                 drop(source.take());
                 picture.lock().unwrap().pending = None;
                 samples.lock().unwrap().clear();
                 audio.reset_state()?;
-                source = Some(Session::new(from, tag, format, picture.clone()));
+                source = Some(Session::new(tag, format, picture.clone()));
             }
             let active = source.as_mut().unwrap();
             if active.format != format {
                 continue;
             }
             active.last = Instant::now();
-            active.reply(&socket, true);
+            active.reply(socket, true);
             continue;
         }
         let Some(active) = source.as_mut() else {
@@ -184,7 +202,7 @@ pub(super) fn receive<P>(
             continue;
         }
         if &b[..4] == wire::VIDEO {
-            active.video(b, &socket);
+            active.video(b, socket);
         } else if &b[..4] == wire::AUDIO {
             if let (wire::media::Part::Complete(bytes), _) = active.audio.push(b) {
                 let mut pcm = [0.; config::AUDIO_SAMPLES];
@@ -212,9 +230,9 @@ pub(super) fn receive<P>(
             }
         }
     }
-    if let Some((peer, tag)) = last_peer {
+    if let (Some(socket), Some(tag)) = (server.active(), last_tag) {
         for _ in 0..3 {
-            let _ = socket.send_to(&tag.signal(wire::CLOSED), peer);
+            let _ = socket.send(&tag.signal(wire::CLOSED));
         }
     }
     Ok(())

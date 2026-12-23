@@ -3,7 +3,11 @@ use crate::{
     config::{FEEDBACK_TIMEOUT, HEARTBEAT_INTERVAL},
     Result,
 };
-use std::{hash::BuildHasher, net::SocketAddrV4, time::Instant};
+use std::{
+    hash::BuildHasher,
+    sync::{atomic::AtomicBool, Arc},
+    time::Instant,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum State {
@@ -16,21 +20,20 @@ pub enum State {
 }
 
 pub struct Link {
-    pub socket: UdpSocket,
+    pub socket: Arc<Channel>,
     pub tag: Tag,
     pub viewport: Option<(u32, u32)>,
     pub refresh: bool,
     format: Option<Format>,
     next: Instant,
     last: Option<Instant>,
-    started: Instant,
+    started: Option<Instant>,
 }
 
 impl Link {
-    pub fn new(addr: SocketAddrV4) -> io::Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
-        socket.connect(addr)?;
-        socket.set_nonblocking(true)?;
+    pub fn connect(target: Target, stop: &AtomicBool) -> Result<Self> {
+        let socket = Arc::new(handshake::connect(target, stop)?);
+        let addr = target.addr;
         let session = std::collections::hash_map::RandomState::new().hash_one(addr) as u32;
         let now = Instant::now();
         Ok(Self {
@@ -44,7 +47,7 @@ impl Link {
             format: None,
             next: now,
             last: None,
-            started: now,
+            started: None,
         })
     }
 
@@ -52,7 +55,7 @@ impl Link {
         self.tag.generation = self.tag.generation.wrapping_add(1);
         self.format = format;
         self.last = None;
-        self.started = now;
+        self.started = None;
         self.next = now;
         self.refresh = false;
     }
@@ -68,7 +71,8 @@ impl Link {
         let mut buf = [0; 64];
         for _ in 0..16 {
             let n = match self.socket.recv(&mut buf) {
-                Ok(n) => n,
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
                 Err(e) if transient(&e) => break,
                 Err(e) => return Err(e.into()),
             };
@@ -101,18 +105,21 @@ impl Link {
             }
         }
         if now >= self.next {
+            // Count only time spent waiting for a reply, not encoder startup.
+            self.started.get_or_insert(now);
             self.next = now + HEARTBEAT_INTERVAL;
             if let Some(format) = self.format {
-                send(&self.socket, &self.tag.proposal(OFFER, format))?;
+                self.socket.send(&self.tag.proposal(OFFER, format))?;
             } else {
-                send(&self.socket, &self.tag.signal(HELLO))?;
+                self.socket.send(&self.tag.signal(HELLO))?;
             }
         }
         if self.last.is_none() {
-            if now.duration_since(self.started) >= Duration::from_secs(10) {
-                return Err(
-                    "No Local View v3 reply. Check the connection and update both devices.".into(),
-                );
+            if self
+                .started
+                .is_some_and(|t| now.duration_since(t) >= CONNECT_TIMEOUT)
+            {
+                return Err("LV4 connected, but video negotiation timed out.".into());
             }
             return Ok(State::Waiting);
         }

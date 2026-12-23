@@ -1,22 +1,27 @@
-//! Local View 3. All integers use network byte order. A session is scoped
+//! Local View 4. All integers use network byte order. A session is scoped
 //! to one UDP endpoint. Each encoder attempt has a fresh generation.
 use crate::video::{self, Codecs, Format};
 use std::{io, net::UdpSocket, time::Duration};
 
+mod handshake;
 mod link;
+mod secure;
+pub use handshake::{Identity, Server};
 pub use link::{Link, State};
+pub use secure::{fingerprint, Channel, Target};
 pub mod media;
 
-pub const HELLO: &[u8; 4] = b"LV3?";
-pub const VIEW: &[u8; 4] = b"LV3R";
-pub const OFFER: &[u8; 4] = b"LV3O";
-pub const ACCEPT: &[u8; 4] = b"LV3+";
-pub const REJECT: &[u8; 4] = b"LV3!";
-pub const CLOSED: &[u8; 4] = b"LV3-";
-pub const REFRESH: &[u8; 4] = b"LV3I";
-pub const VIDEO: &[u8; 4] = b"LV3V";
-pub const AUDIO: &[u8; 4] = b"LV3A";
+pub const HELLO: &[u8; 4] = b"LV4?";
+pub const VIEW: &[u8; 4] = b"LV4R";
+pub const OFFER: &[u8; 4] = b"LV4O";
+pub const ACCEPT: &[u8; 4] = b"LV4+";
+pub const REJECT: &[u8; 4] = b"LV4!";
+pub const CLOSED: &[u8; 4] = b"LV4-";
+pub const REFRESH: &[u8; 4] = b"LV4I";
+pub const VIDEO: &[u8; 4] = b"LV4V";
+pub const AUDIO: &[u8; 4] = b"LV4A";
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Tag {
@@ -85,12 +90,7 @@ pub fn transient(e: &io::Error) -> bool {
     )
 }
 
-fn send(socket: &UdpSocket, data: &[u8]) -> io::Result<()> {
-    match socket.send(data) {
-        Err(e) if !transient(&e) => Err(e),
-        _ => Ok(()),
-    }
-}
-
+#[cfg(test)]
+mod security_tests;
 #[cfg(test)]
 mod tests;

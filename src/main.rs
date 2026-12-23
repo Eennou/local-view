@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::Ipv4Addr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -22,13 +22,15 @@ mod receive;
 mod send;
 mod video;
 mod wire;
+use wire::Target;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn destination(ip: Ipv4Addr) -> Result<SocketAddrV4> {
+fn destination(target: Target) -> Result<Target> {
+    let ip = target.addr.ip();
     if !(ip.is_private() || ip.is_loopback() || ip.is_link_local()) {
         return Err("Use a local IPv4 address".into());
     }
-    Ok(SocketAddrV4::new(ip, config::STREAM_PORT))
+    Ok(target)
 }
 
 fn main() {
@@ -53,14 +55,14 @@ struct Worker {
 }
 impl Worker {
     fn start(
-        addr: SocketAddrV4,
+        addr: Target,
         audio: bool,
         init: impl FnOnce(Option<Samples>) -> Result<Capture> + Send + 'static,
     ) -> Self {
         Self::start_with(addr, audio, video::Codecs::ALL, init)
     }
     fn start_with(
-        addr: SocketAddrV4,
+        addr: Target,
         audio: bool,
         codecs: video::Codecs,
         init: impl FnOnce(Option<Samples>) -> Result<Capture> + Send + 'static,

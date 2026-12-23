@@ -13,6 +13,7 @@ const BUTTON: i32 = 101;
 const HIDE: usize = 1;
 thread_local! {
     static WINDOWED: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
+    pub(super) static CODE: RefCell<String> = const { RefCell::new(String::new()) };
     static LAST: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
@@ -202,12 +203,14 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
 }
 
 unsafe fn waiting(dc: HDC, r: RECT, dpi: i32) {
+    let code = CODE.with_borrow(Clone::clone);
     let mid = r.bottom / 2;
     let line = 26 * dpi / 96;
     SetBkMode(dc, TRANSPARENT);
     for (text, top, size, weight, color) in [
         (receive::WAITING, mid - line, 16, 400, 0xaaaaaa),
         (discovery::receiver_name(), mid, 18, 700, 0xdddddd),
+        (code.as_str(), mid + line, 18, 400, 0xdddddd),
     ] {
         let mut info = LOGFONTW {
             lfHeight: -size * dpi / 96,
@@ -324,6 +327,7 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_DESTROY => {
             KillTimer(hwnd, HIDE);
             LAST.set(None);
+            CODE.set(String::new());
             WINDOWED.set(None);
         }
         _ => return window_proc(hwnd, msg, w, l),

@@ -1,10 +1,4 @@
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Codec {
-    H264 = 1,
-    H265 = 2,
-    Av1 = 4,
-}
+pub use crate::config::VideoCodec as Codec;
 
 // Offer just one opened encoder at a time. This also works on devices
 // which cannot keep several hardware sessions open at once.
@@ -13,12 +7,30 @@ pub struct Codecs(pub u8);
 impl Codecs {
     pub const ALL: Self = Self(7);
     pub fn next(&mut self) -> Option<Codec> {
-        let c = [Codec::Av1, Codec::H265, Codec::H264]
+        self.next_in_order(&crate::config::VIDEO_CODEC_PRIORITY)
+    }
+
+    fn next_in_order(&mut self, priority: &[Codec]) -> Option<Codec> {
+        let c = priority
             .into_iter()
+            .copied()
             .find(|&c| self.0 & c as u8 != 0)?;
         self.0 &= !(c as u8);
         Some(c)
     }
+}
+
+#[test]
+fn configured_order_and_available_codecs() {
+    let priority = [Codec::H264, Codec::Av1, Codec::H265];
+    let mut available = Codecs::ALL;
+    assert_eq!(available.next_in_order(&priority), Some(Codec::H264));
+    assert_eq!(available.next_in_order(&priority), Some(Codec::Av1));
+    assert_eq!(available.next_in_order(&priority), Some(Codec::H265));
+    assert_eq!(available.next_in_order(&priority), None);
+    let mut available = Codecs(Codec::H265 as u8 | Codec::Av1 as u8);
+    assert_eq!(available.next_in_order(&priority), Some(Codec::Av1));
+    assert_eq!(available.next_in_order(&priority), Some(Codec::H265));
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

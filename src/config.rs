@@ -30,6 +30,24 @@ pub const DISPLAY_HOST_GRACE: Duration = Duration::from_secs(8);
 #[cfg(windows)]
 pub const DRIVER_UNPACK_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum VideoCodec {
+    H264 = 1,
+    H265 = 2,
+    Av1 = 4,
+}
+
+// First usable codec wins. List each codec exactly once; the sender's order
+// determines negotiation. Change the order and rebuild the sender to apply it.
+pub const VIDEO_CODEC_PRIORITY: [VideoCodec; 3] =
+    [VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264];
+const _: () = assert!(
+    VIDEO_CODEC_PRIORITY[0] as u8 | VIDEO_CODEC_PRIORITY[1] as u8 | VIDEO_CODEC_PRIORITY[2] as u8
+        == 7,
+    "VIDEO_CODEC_PRIORITY must contain AV1, H.265 and H.264 exactly once"
+);
+
 pub const FPS: u32 = 30;
 pub const VIDEO_BITRATE: u64 = 6_000_000;
 pub const VIDEO_TICKS: u64 = 90_000 / FPS as u64;

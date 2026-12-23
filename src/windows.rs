@@ -190,15 +190,16 @@ struct Active {
     worker: Worker,
     view: Option<View>,
 }
-fn start(target: Option<(Ipv4Addr, isize)>, audio: bool, theme: ElementTheme) -> Result<Active> {
-    if let Some((ip, monitor)) = target {
+fn start(target: Option<(Target, isize)>, audio: bool, theme: ElementTheme) -> Result<Active> {
+    if let Some((receiver, monitor)) = target {
         return Ok(Active {
-            worker: Worker::start(destination(ip)?, audio, move |q| capture(q, monitor)),
+            worker: Worker::start(destination(receiver)?, audio, move |q| capture(q, monitor)),
             view: None,
         });
     }
     let picture = receive::Picture::default();
-    let worker = receive::listen(picture.clone())?;
+    let (worker, code) = receive::listen(picture.clone())?;
+    viewer::CODE.set(code);
     let view = create_view(picture, theme)?;
     unsafe {
         ShowWindow(view.hwnd, SW_SHOW);
@@ -364,7 +365,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
 thread_local! {
     static RECEIVERS: RefCell<discovery::Devices> = const { RefCell::new(Vec::new()) };
 }
-fn selected_ip(selector: &Selector) -> windows::core::Result<Option<Ipv4Addr>> {
+fn selected_target(selector: &Selector) -> windows::core::Result<Option<Target>> {
     let index = selector.SelectedIndex()?;
     Ok(RECEIVERS.with_borrow(|devices| devices.get(index as usize).map(|d| d.0)))
 }
@@ -380,16 +381,16 @@ fn show_devices(
     empty: &TextBlock,
     devices: discovery::Devices,
 ) -> windows::core::Result<()> {
-    let old = selected_ip(selector)?;
+    let old = selected_target(selector)?;
     let items = selector.cast::<ItemsControl>()?.Items()?;
     selector.SetSelectedIndex(-1)?;
     items.Clear()?;
     visible(empty, devices.is_empty())?;
     let mut index = -1;
-    for (i, (addr, name)) in devices.iter().enumerate() {
-        let label = HSTRING::from(format!("{name} · {addr}"));
+    for (i, (target, caption)) in devices.iter().enumerate() {
+        let label = HSTRING::from(caption.as_str());
         items.Append(windows::Foundation::PropertyValue::CreateString(label)?)?;
-        if Some(*addr) == old {
+        if Some(*target) == old {
             index = i as i32;
         }
     }
@@ -505,7 +506,7 @@ pub fn run() -> Result<()> {
                 )?;
                 share
                     .cast::<Control>()?
-                    .SetIsEnabled(!rx && !active && selected_ip(&selector)?.is_some())?;
+                    .SetIsEnabled(!rx && !active && selected_target(&selector)?.is_some())?;
                 send.cast::<Control>()?.SetIsEnabled(!active)?;
                 receive.cast::<Control>()?.SetIsEnabled(!active)?;
                 hint.SetText(HSTRING::from(discovery::hint(rx)))?;
@@ -531,7 +532,7 @@ pub fn run() -> Result<()> {
             let target = if rx {
                 None
             } else {
-                let Some(ip) = selected_ip(&picker)? else {
+                let Some(receiver) = selected_target(&picker)? else {
                     return refresh(false, "Select a receiver");
                 };
                 let Some((id, _)) = displays.get(monitor.SelectedIndex()? as usize) else {
@@ -541,7 +542,7 @@ pub fn run() -> Result<()> {
                 if *id == 0 && !virtual_display::confirm() {
                     return Ok(());
                 }
-                Some((ip, *id))
+                Some((receiver, *id))
             };
             match start(target, include_audio, theme_root.ActualTheme()?) {
                 Ok(stream) => {
@@ -609,7 +610,7 @@ pub fn run() -> Result<()> {
                             show_devices(&selector, &empty, devices)?;
                         }
                     }
-                    let ready = selected_ip(&selector)?.is_some();
+                    let ready = selected_target(&selector)?.is_some();
                     let control = share.cast::<Control>()?;
                     if control.IsEnabled()? != ready {
                         control.SetIsEnabled(ready)?;

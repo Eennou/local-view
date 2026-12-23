@@ -5,26 +5,61 @@ use crate::{
 };
 use std::time::Instant;
 
-fn pair() -> (Link, UdpSocket) {
+pub(super) fn pair() -> (Link, Channel) {
+    let (link, server) = connected();
+    (link, server.into_channel())
+}
+
+pub(super) fn connected() -> (Link, Server) {
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let std::net::SocketAddr::V4(addr) = peer.local_addr().unwrap() else {
         unreachable!()
     };
-    let link = Link::new(addr).unwrap();
-    peer.connect(("127.0.0.1", link.socket.local_addr().unwrap().port()))
-        .unwrap();
-    (link, peer)
+    let identity = Identity::new().unwrap();
+    let target = Target {
+        addr,
+        key: identity.public,
+    };
+    let client = std::thread::spawn(move || {
+        Link::connect(target, &std::sync::atomic::AtomicBool::new(false)).unwrap()
+    });
+    let mut server = Server::new(peer, identity);
+    let mut request = [0; 128];
+    let (n, from) = server.socket.recv_from(&mut request).unwrap();
+    server.receive(from, &request[..n], &mut []);
+    server.socket.connect(from).unwrap();
+    (client.join().unwrap(), server)
 }
-fn read(peer: &UdpSocket) -> Vec<u8> {
+fn read(peer: &Channel) -> Vec<u8> {
     let mut b = [0; media::MTU];
-    let n = peer.recv(&mut b).unwrap();
+    let n = peer.recv(&mut b).unwrap().unwrap();
     b[..n].to_vec()
+}
+// A loopback send can return before the nonblocking socket becomes readable.
+fn response(link: &mut Link, now: Instant, previous: State) -> State {
+    let start = Instant::now();
+    loop {
+        let state = link.poll(now).unwrap();
+        if state != previous || start.elapsed() >= Duration::from_secs(1) {
+            return state;
+        }
+        std::thread::yield_now();
+    }
 }
 const HEVC: Format = Format {
     codec: Codec::H265,
     size: (2560, 1440),
 };
+
+#[test]
+fn offer_timeout_starts_after_encoder_setup() {
+    let (mut link, peer) = pair();
+    let now = Instant::now();
+    link.begin(now, Some(HEVC));
+    assert_eq!(link.poll(now + CONNECT_TIMEOUT).unwrap(), State::Waiting);
+    assert_eq!(offer(&read(&peer)), Some(HEVC));
+}
 
 #[test]
 fn retry_confirm_reconnect_and_close() {
@@ -33,7 +68,7 @@ fn retry_confirm_reconnect_and_close() {
     assert_eq!(link.poll(now).unwrap(), State::Waiting);
     assert_eq!(read(&peer), link.tag.signal(HELLO));
     peer.send(&link.tag.view((1024, 768))).unwrap();
-    assert_eq!(link.poll(now).unwrap(), State::Connected);
+    assert_eq!(response(&mut link, now, State::Waiting), State::Connected);
     assert_eq!(link.viewport, Some((1024, 768)));
 
     link.begin(now, Some(HEVC));
@@ -50,7 +85,7 @@ fn retry_confirm_reconnect_and_close() {
     for _ in 0..2 {
         peer.send(&accept).unwrap();
     }
-    assert_eq!(link.poll(later).unwrap(), State::Streaming);
+    assert_eq!(response(&mut link, later, State::Waiting), State::Streaming);
     let timeout = later + FEEDBACK_TIMEOUT;
     assert_eq!(link.poll(timeout).unwrap(), State::Reconnect);
     assert_ne!(link.tag, old);
@@ -58,7 +93,10 @@ fn retry_confirm_reconnect_and_close() {
     assert_eq!(link.poll(timeout).unwrap(), State::Waiting);
     assert_eq!(read(&peer), link.tag.signal(HELLO));
     peer.send(&link.tag.view((1920, 1080))).unwrap();
-    assert_eq!(link.poll(timeout).unwrap(), State::Connected);
+    assert_eq!(
+        response(&mut link, timeout, State::Waiting),
+        State::Connected
+    );
     let resized = Format {
         size: (1920, 1080),
         ..HEVC
@@ -76,9 +114,15 @@ fn retry_confirm_reconnect_and_close() {
     .unwrap();
     assert_eq!(link.poll(timeout).unwrap(), State::Waiting);
     peer.send(&link.tag.proposal(ACCEPT, resized)).unwrap();
-    assert_eq!(link.poll(timeout).unwrap(), State::Streaming);
+    assert_eq!(
+        response(&mut link, timeout, State::Waiting),
+        State::Streaming
+    );
     peer.send(&link.tag.signal(CLOSED)).unwrap();
-    assert_eq!(link.poll(timeout).unwrap(), State::Closed);
+    assert_eq!(
+        response(&mut link, timeout, State::Streaming),
+        State::Closed
+    );
 }
 
 #[test]
@@ -93,7 +137,7 @@ fn legacy_silence_and_invalid_formats_never_start_video() {
         .poll(now + Duration::from_secs(11))
         .unwrap_err()
         .to_string()
-        .contains("v3"));
+        .contains("video negotiation timed out"));
     let mut bad = link.tag.proposal(OFFER, HEVC);
     for mask in [0, 3, 7, 8, 255] {
         bad[16] = mask;
@@ -124,7 +168,7 @@ fn only_sender_encode_and_receiver_decode_must_intersect() {
                 REJECT
             };
             peer.send(&link.tag.proposal(kind, format)).unwrap();
-            match link.poll(now).unwrap() {
+            match response(&mut link, now, State::Waiting) {
                 State::Streaming => return Some(codec),
                 State::Rejected => previous = Some((link.tag, format)),
                 state => panic!("{state:?}"),
@@ -133,7 +177,10 @@ fn only_sender_encode_and_receiver_decode_must_intersect() {
         None
     }
     assert_eq!(negotiate(Codecs(4), Codecs(6)), Some(Codec::Av1));
-    assert_eq!(negotiate(Codecs::ALL, Codecs(3)), Some(Codec::H265));
+    let expected = crate::config::VIDEO_CODEC_PRIORITY
+        .into_iter()
+        .find(|codec| 3 & *codec as u8 != 0);
+    assert_eq!(negotiate(Codecs::ALL, Codecs(3)), expected);
     assert_eq!(negotiate(Codecs(3), Codecs(5)), Some(Codec::H264));
     assert_eq!(negotiate(Codecs(4), Codecs(3)), None);
     assert_eq!(negotiate(Codecs(0), Codecs::ALL), None);

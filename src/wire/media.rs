@@ -2,13 +2,13 @@ use super::*;
 
 // Header: kind, session, generation, frame number, fragment index, count.
 // Independent audio and video numbering keeps audio loss from invalidating video.
-pub const MTU: usize = 1328;
+pub const MTU: usize = secure::PACKET - secure::OVERHEAD;
 const HEADER: usize = 20;
 pub const PAYLOAD: usize = MTU - HEADER;
 const LIMIT: usize = 8 * 1024 * 1024;
 
 pub fn send_frame(
-    socket: &UdpSocket,
+    socket: &Channel,
     tag: Tag,
     kind: &[u8; 4],
     number: u32,
@@ -34,7 +34,7 @@ pub fn send_frame(
         }
         packet[16..18].copy_from_slice(&(i as u16).to_be_bytes());
         packet[HEADER..HEADER + chunk.len()].copy_from_slice(chunk);
-        send(socket, &packet[..HEADER + chunk.len()])?;
+        socket.send(&packet[..HEADER + chunk.len()])?;
     }
     Ok(())
 }

@@ -40,7 +40,7 @@ fn open(
     while let Some(codec) = remaining.next() {
         let format = Format { codec, size };
         link.begin(Instant::now(), Some(format));
-        match video::Sender::new(link.socket.try_clone()?, link.tag, format) {
+        match video::Sender::new(&link.socket, link.tag, format) {
             Ok(sender) => {
                 return Ok(Stream {
                     format,
@@ -79,14 +79,14 @@ fn status(codec: Codec, audio: bool) -> &'static str {
 }
 
 pub(super) fn run(
-    addr: SocketAddrV4,
+    addr: Target,
     samples: Option<Samples>,
     mut capture: Capture,
     stop: &AtomicBool,
     notify: std::sync::mpsc::Sender<&'static str>,
     allowed: Codecs,
 ) -> Result<()> {
-    let mut link = Link::new(addr)?;
+    let mut link = Link::connect(addr, stop)?;
     let mut stream: Option<Stream> = None;
     let mut remaining = allowed;
     let mut failures = Vec::new();
@@ -107,6 +107,7 @@ pub(super) fn run(
             State::Reconnect => {
                 let _ = notify.send("Reconnecting...");
                 stream = None;
+                link = Link::connect(addr, stop)?;
                 start = Instant::now();
                 next = 0;
                 continue;
@@ -134,7 +135,7 @@ pub(super) fn run(
                     if let Some(q) = &samples {
                         q.lock().unwrap().clear();
                         active.audio = Some(audio::Sender::new(
-                            link.socket.try_clone()?,
+                            link.socket.clone(),
                             link.tag,
                             q.clone(),
                         )?);
