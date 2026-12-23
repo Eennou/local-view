@@ -46,6 +46,9 @@ impl Session {
     pub fn accepted(&self) -> bool {
         self.reported == Some(true)
     }
+    pub fn negotiating(&self) -> bool {
+        self.reported.is_none()
+    }
     pub fn allows(&self, tag: Tag) -> bool {
         self.tag.session == tag.session
             && tag.generation.wrapping_sub(self.tag.generation) <= i32::MAX as u32

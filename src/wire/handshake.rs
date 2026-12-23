@@ -15,13 +15,26 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-// NK with empty payloads: ephemeral public key and authentication tag.
-const PREFIX: &[u8; 4] = b"LV4K";
-const MESSAGE_LEN: usize = 4 + 32 + 16;
+// Both NK messages carry the sender's full version as authenticated payload.
+const PREFIX: &[u8; 4] = b"LV:K";
+const MESSAGE_LEN: usize = 4 + 32 + Version::LEN + 16;
 type Message = [u8; MESSAGE_LEN];
 
-pub(super) fn builder<'a>() -> Result<Builder<'a>> {
+fn builder<'a>() -> Result<Builder<'a>> {
     Ok(Builder::new("Noise_NK_25519_ChaChaPoly_BLAKE2s".parse()?).prologue(PREFIX)?)
+}
+
+fn write_version(state: &mut snow::HandshakeState, version: Version) -> Result<Message> {
+    let mut packet = [0; MESSAGE_LEN];
+    packet[..4].copy_from_slice(PREFIX);
+    state.write_message(&version.encode(), &mut packet[4..])?;
+    Ok(packet)
+}
+
+fn read_version(state: &mut snow::HandshakeState, packet: &Message) -> Result<Version> {
+    let mut payload = [0; Version::LEN];
+    state.read_message(&packet[4..], &mut payload)?;
+    Ok(Version::decode(payload))
 }
 
 fn valid_key(key: &[u8]) -> bool {
@@ -50,34 +63,40 @@ impl Identity {
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
         request: &Message,
-    ) -> Result<(Channel, Message)> {
+    ) -> Result<(Option<Channel>, Message)> {
         let mut state = builder()?
             .local_private_key(&self.private)?
             .build_responder()?;
-        state.read_message(&request[4..], &mut [])?;
-        let mut reply = [0; MESSAGE_LEN];
-        reply[..4].copy_from_slice(PREFIX);
-        state.write_message(&[], &mut reply[4..])?;
-        Ok((
-            Channel::new(socket, peer, state.into_stateless_transport_mode()?),
-            reply,
-        ))
+        let remote = read_version(&mut state, request)?;
+        let reply = write_version(&mut state, VERSION)?;
+        // Return our version even on mismatch so the sender can explain the failure.
+        let Some(protocol) = VERSION.negotiate(remote) else {
+            return Ok((None, reply));
+        };
+        let channel = Channel::new(
+            socket,
+            peer,
+            protocol,
+            state.into_stateless_transport_mode()?,
+        );
+        Ok((Some(channel), reply))
     }
 }
 
-pub fn connect(target: Target, stop: &AtomicBool) -> Result<Channel> {
+pub(super) fn initiate(key: &[u8], version: Version) -> Result<(snow::HandshakeState, Message)> {
+    let mut state = builder()?.remote_public_key(key)?.build_initiator()?;
+    let request = write_version(&mut state, version)?;
+    Ok((state, request))
+}
+
+pub(super) fn connect(target: Target, local: Version, stop: &AtomicBool) -> Result<Channel> {
     if !valid_key(&target.key) {
         return Err("Invalid receiver key".into());
     }
     let socket = Arc::new(UdpSocket::bind("0.0.0.0:0")?);
     socket.connect(target.addr)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut state = builder()?
-        .remote_public_key(&target.key)?
-        .build_initiator()?;
-    let mut request = [0; MESSAGE_LEN];
-    request[..4].copy_from_slice(PREFIX);
-    state.write_message(&[], &mut request[4..])?;
+    let (mut state, request) = initiate(&target.key, local)?;
     let start = Instant::now();
     let mut next = start;
     let mut buf = [0; 65536];
@@ -95,21 +114,28 @@ pub fn connect(target: Target, stop: &AtomicBool) -> Result<Channel> {
             Err(e) if transient(&e) => continue,
             Err(e) => return Err(e.into()),
         };
-        if n == request.len()
-            && buf.starts_with(PREFIX)
-            && valid_key(&buf[4..36])
-            && state.read_message(&buf[4..n], &mut []).is_ok()
-        {
-            socket.set_nonblocking(true)?;
-            return Ok(Channel::new(
-                socket,
-                target.addr.into(),
-                state.into_stateless_transport_mode()?,
-            ));
+        let Ok(reply) = <&Message>::try_from(&buf[..n]) else {
+            continue;
+        };
+        if !reply.starts_with(PREFIX) || !valid_key(&reply[4..36]) {
+            continue;
         }
+        let Ok(remote) = read_version(&mut state, reply) else {
+            continue;
+        };
+        let protocol = local.negotiate(remote).ok_or_else(|| {
+            format!("Incompatible protocol versions (sender {local}, receiver {remote})")
+        })?;
+        socket.set_nonblocking(true)?;
+        return Ok(Channel::new(
+            socket,
+            target.addr.into(),
+            protocol,
+            state.into_stateless_transport_mode()?,
+        ));
     }
     Err(format!(
-        "No secure LV4 reply from {}. Check the receiver code and UDP port.",
+        "No secure Local View reply from {}. Check the receiver code and UDP port.",
         target.addr
     )
     .into())
@@ -179,6 +205,7 @@ impl Server {
                     .answer(self.socket.clone(), peer, request)
                     .ok()?;
                 let _ = self.socket.send_to(&reply, peer);
+                let channel = channel?;
                 self.connection = Some(Connection {
                     channel,
                     request: *request,
@@ -196,6 +223,52 @@ impl Server {
         c.last = Instant::now();
         Some((&c.channel, len))
     }
+}
+
+#[test]
+fn mismatched_major_does_not_claim_receiver_and_reconnect_renegotiates() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let identity = Identity::new().unwrap();
+    let target = Target {
+        addr,
+        key: identity.public,
+    };
+    let mut server = Server::new(socket, identity);
+    let attempt = |server: &mut Server, local| {
+        let client = std::thread::spawn(move || {
+            connect(target, local, &AtomicBool::new(false)).map_err(|e| e.to_string())
+        });
+        let mut packet = [0; 128];
+        let (n, from) = server.socket.recv_from(&mut packet).unwrap();
+        server.receive(from, &packet[..n], &mut []);
+        client.join().unwrap()
+    };
+    let mut bytes = VERSION.encode();
+    bytes[1] ^= 1;
+    let other = Version::decode(bytes);
+    let error = attempt(&mut server, other).err().unwrap();
+    assert!(error.contains(&format!("sender {other}, receiver {VERSION}")));
+    assert!(server.connection.is_none());
+
+    let client = attempt(&mut server, VERSION).unwrap();
+    assert_eq!(client.peer_version(), VERSION);
+    assert_eq!(server.active().unwrap().peer_version(), VERSION);
+    server.connection.as_mut().unwrap().last -= CONNECT_TIMEOUT;
+    assert!(server.active().is_none());
+    let mut bytes = VERSION.encode();
+    bytes[3] ^= 1;
+    bytes[5] ^= 1;
+    let newer = Version::decode(bytes);
+    let client = attempt(&mut server, newer).unwrap();
+    assert_eq!(client.peer_version(), VERSION);
+    assert_eq!(server.active().unwrap().peer_version(), newer);
+    assert!(client.supports(Feature::AUDIO));
 }
 
 #[test]

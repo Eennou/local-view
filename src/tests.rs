@@ -162,12 +162,15 @@ fn roundtrip(detailed: bool, codec: video::Codec) {
 #[test]
 #[ignore = "Requires a shared hardware codec for both sizes"]
 fn negotiate_and_resize() {
+    video::prepare();
     let picture = receive::Picture::default();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
     socket
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
+    let monitor = socket.try_clone().unwrap();
+    let normal_timeout = monitor.read_timeout().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let out = picture.clone();
@@ -214,6 +217,8 @@ fn negotiate_and_resize() {
                 .take()
                 .is_some_and(|f| (f.width, f.height) == expected)
             {
+                eprintln!("{expected:?} first picture in {:?}", start.elapsed());
+                assert_eq!(monitor.read_timeout().unwrap(), normal_timeout);
                 break;
             }
             assert!(

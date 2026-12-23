@@ -28,6 +28,7 @@ pub fn fingerprint(key: &[u8; 32]) -> String {
 pub struct Channel {
     pub(super) socket: Arc<UdpSocket>,
     pub(super) peer: SocketAddr,
+    protocol: version::Protocol,
     noise: StatelessTransportState,
     next: AtomicU64,
     seen: Mutex<Window>,
@@ -37,15 +38,25 @@ impl Channel {
     pub(super) fn new(
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
+        protocol: version::Protocol,
         noise: StatelessTransportState,
     ) -> Self {
         Self {
             socket,
             peer,
+            protocol,
             noise,
             next: AtomicU64::new(0),
             seen: Mutex::default(),
         }
+    }
+
+    pub fn peer_version(&self) -> Version {
+        self.protocol.peer
+    }
+
+    pub fn supports(&self, feature: Feature) -> bool {
+        self.protocol.supports(feature)
     }
 
     pub fn send(&self, data: &[u8]) -> io::Result<()> {

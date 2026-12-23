@@ -1,17 +1,10 @@
 //! Vulkan device extension inventory. Extension presence alone does not
 //! establish that a particular profile, resolution or queue is supported.
 use ash::{vk, Entry};
-use std::{ffi::CStr, sync::Once};
+use std::ffi::CStr;
 
-pub(crate) fn report_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        if let Err(error) = report() {
-            eprintln!("Vulkan video inventory unavailable: {error}");
-        }
-    });
-}
-
+#[test]
+#[ignore = "Print Vulkan device and queue inventory with --nocapture"]
 fn report() -> Result<(), Box<dyn std::error::Error>> {
     let entry = unsafe { Entry::load()? };
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);

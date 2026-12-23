@@ -83,7 +83,6 @@ fn encode(
     frames: mpsc::Receiver<Input>,
     ready: mpsc::SyncSender<()>,
 ) -> Result<()> {
-    super::vulkan_probe::report_once();
     let mut headers = Headers::default();
     let mut first_packet = true;
     let mut number = 0u32;
@@ -126,6 +125,10 @@ fn encode(
                 }
             }
         }
+    }
+    #[cfg(windows)]
+    if super::media_foundation::encoder_missing(format.codec) {
+        return Err(format!("No {} hardware encoder MFT registered", format.codec).into());
     }
     let factory = EncoderFactory::new()?;
     let mut reset = retry.is_some();

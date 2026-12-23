@@ -3,9 +3,10 @@ use super::{Codec, Format, Picture};
 use crate::{config, Result};
 use pixelforge::{
     decoder::{DecodeConfig, DecodeStatus, FramePoll},
-    BitDepth, ChromaFormat, EncodeConfig, Frame, RateControl, VideoContextBuilder, YuvDownloader,
-    YuvLayout, YuvUploader,
+    BitDepth, ChromaFormat, EncodeConfig, Frame, RateControl, VideoContext, VideoContextBuilder,
+    VideoInstance, YuvDownloader, YuvLayout, YuvUploader,
 };
+use std::sync::Mutex;
 
 fn codec(codec: Codec) -> pixelforge::Codec {
     match codec {
@@ -15,13 +16,68 @@ fn codec(codec: Codec) -> pixelforge::Codec {
     }
 }
 
-fn require_hardware(context: &pixelforge::VideoContext) -> Result<()> {
+fn require_hardware(context: &VideoContext) -> Result<()> {
     // pixelforge uses its own ash build, so compare Vulkan's numeric device type.
     if context.device_properties().device_type.as_raw() == ash::vk::PhysicalDeviceType::CPU.as_raw()
     {
         return Err("Vulkan Video selected a software device".into());
     }
     Ok(())
+}
+
+// Keep the loader alive across attempts, but give each stream its own device.
+// PixelForge retains retired encoder semaphores until the device is dropped.
+struct Cache {
+    instance: Option<VideoInstance>,
+    prepared: Option<VideoContext>,
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    instance: None,
+    prepared: None,
+});
+
+impl Cache {
+    fn build(&mut self, builder: VideoContextBuilder) -> Result<VideoContext> {
+        if self.instance.is_none() {
+            self.instance = Some(builder.build_instance()?);
+        }
+        let context = builder.build_on(self.instance.as_ref().unwrap())?;
+        require_hardware(&context)?;
+        Ok(context)
+    }
+}
+
+pub(super) fn prepare() {
+    let mut cache = CACHE.lock().unwrap();
+    if cache.prepared.is_none() {
+        // PixelForge enables the available video codecs on the selected GPU.
+        // Don't require any particular codec or direction during warm-up.
+        cache.prepared = cache
+            .build(VideoContextBuilder::new().app_name("Local View"))
+            .ok();
+    }
+}
+
+fn context(codec: pixelforge::Codec, encode: bool) -> Result<VideoContext> {
+    let mut cache = CACHE.lock().unwrap();
+    if let Some(context) = cache.prepared.take_if(|ctx| {
+        if encode {
+            ctx.supports_encode(codec)
+        } else {
+            ctx.supports_decode(codec)
+        }
+    }) {
+        return Ok(context);
+    }
+    // Another GPU may support this codec. Keep the spare for the next
+    // candidate if this one fails, including on machines without AV1 encode.
+    let builder = VideoContextBuilder::new().app_name("Local View");
+    cache.build(if encode {
+        builder.require_encode(codec)
+    } else {
+        builder.require_decode(codec)
+    })
 }
 
 pub struct Encoder {
@@ -37,11 +93,7 @@ impl Encoder {
             return Err("Invalid video size".into());
         }
         let codec = codec(format.codec);
-        let context = VideoContextBuilder::new()
-            .app_name("Local View")
-            .require_encode(codec)
-            .build()?;
-        require_hardware(&context)?;
+        let context = context(codec, true)?;
         let settings = EncodeConfig::new(codec, format.size.0, format.size.1)
             .with_frame_rate(config::FPS, 1)
             .with_rate_control(RateControl::Cbr {
@@ -95,11 +147,7 @@ impl Decoder {
             return Err("Invalid video size".into());
         }
         let codec = codec(format.codec);
-        let context = VideoContextBuilder::new()
-            .app_name("Local View")
-            .require_decode(codec)
-            .build()?;
-        require_hardware(&context)?;
+        let context = context(codec, false)?;
         let decoder = pixelforge::decoder::Decoder::new(context.clone(), DecodeConfig::new(codec))?;
         let downloader = YuvDownloader::new(&context)?;
         Ok(Self {
