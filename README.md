@@ -28,10 +28,6 @@ Compatible versions use features supported by both versions.
 
 In **Send**, choose **Audio output to capture** before starting **Share Screen with audio**. **System default** uses the default playback device at the start of capture. To capture a specific output, pick the one playing your audio. This does not reroute sound or change Windows settings. Restart Local View to refresh the list after connecting a device.
 
-### Windows audio diagnostics
-
-Launch `.\local-view.exe --audio-debug` on each computer to log device names, stream errors and one-second audio statistics to `%TEMP%\local-view-audio-<PID>.log`. Each stage reports blocks/peak: `0/0` means no data, while a positive count with zero peak means silence. `underruns` counts sender packets with insufficient captured samples. No audio samples are saved. Close the app to stop logging; launch normally to disable diagnostics.
-
 ## Video
 
 Local View tries **AV1 → H.265 (HEVC) → H.264** by default. Change `VIDEO_CODEC_PRIORITY` in [config.rs](src/config.rs) and rebuild the sender to change the order. The selected codec appears in the sender's status line.

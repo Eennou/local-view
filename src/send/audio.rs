@@ -37,8 +37,6 @@ impl Sender {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let worker = thread::spawn(move || {
-            #[cfg(windows)]
-            let stats = crate::audio_debug::STATS.get();
             let mut number = 0u32;
             let mut next = Instant::now();
             while !flag.load(Ordering::Acquire) {
@@ -52,12 +50,6 @@ impl Sender {
                 next = next_deadline(next, now);
                 let mut pcm = [0.; config::AUDIO_SAMPLES];
                 if let Ok(mut queue) = samples.lock() {
-                    #[cfg(windows)]
-                    if let Some(stats) = stats {
-                        if queue.len() < pcm.len() {
-                            stats.empty.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
                     for sample in &mut pcm {
                         *sample = queue.pop_front().unwrap_or_default();
                     }
@@ -71,14 +63,8 @@ impl Sender {
                             .map_err(|e| e.to_string())
                     });
                 if let Err(error) = result {
-                    #[cfg(windows)]
-                    crate::audio_debug::log(format_args!("Audio sender stopped: {error}"));
                     eprintln!("Audio sender stopped: {error}");
                     break;
-                }
-                #[cfg(windows)]
-                if let Some(stats) = stats {
-                    stats.sent.record(&pcm);
                 }
                 number = number.wrapping_add(1);
             }

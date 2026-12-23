@@ -263,11 +263,6 @@ fn start(
     device: Option<cpal::Device>,
     theme: ElementTheme,
 ) -> Result<Active> {
-    if target.is_some() {
-        audio_debug::log(format_args!("sender audio_requested={audio}"));
-    } else {
-        audio_debug::log(format_args!("receiver started"));
-    }
     if let Some((receiver, monitor)) = target {
         return Ok(Active {
             worker: Worker::start(destination(receiver)?, audio, move |q| {
@@ -485,9 +480,6 @@ pub fn run() -> Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--virtual-display")) {
         return virtual_display::host();
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--audio-debug")) {
-        audio_debug::start()?;
     }
     video::warm_up();
     unsafe {

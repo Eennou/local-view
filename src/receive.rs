@@ -73,8 +73,6 @@ pub(super) fn receive<P>(
     let mut audio = opus::Decoder::new(config::AUDIO_RATE, opus::Channels::Stereo)?;
     let samples = Samples::default();
     let mut playback = None;
-    #[cfg(windows)]
-    let stats = crate::audio_debug::STATS.get();
     let mut packet = [0; 65536];
     let mut plain = [0; wire::media::MTU];
     let mut source: Option<Session> = None;
@@ -204,10 +202,6 @@ pub(super) fn receive<P>(
                     }
                 }
                 if let Ok(count) = audio.decode_float(&bytes, &mut pcm, false) {
-                    #[cfg(windows)]
-                    if let Some(stats) = stats {
-                        stats.decoded.record(&pcm[..count * 2]);
-                    }
                     let mut q = samples.lock().unwrap();
                     q.extend(&pcm[..count * 2]);
                     while q.len() > 11520 {
@@ -217,11 +211,6 @@ pub(super) fn receive<P>(
                     drop(q);
                     if playback.is_none() && ready {
                         playback = Some(play(samples.clone())?);
-                    }
-                } else {
-                    #[cfg(windows)]
-                    if let Some(stats) = stats {
-                        stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
