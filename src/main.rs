@@ -8,6 +8,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+mod audio_debug;
 mod config;
 mod discovery;
 static LISTENING: std::sync::LazyLock<String> =

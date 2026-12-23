@@ -410,7 +410,7 @@ fn set_mode(d: &DISPLAY_DEVICEW, target: (u32, u32)) -> Result<(u32, u32)> {
     Ok(selected)
 }
 
-pub(super) fn capture(samples: Option<Samples>) -> Result<Capture> {
+pub(super) fn capture(mut samples: Option<audio::Source>) -> Result<Capture> {
     let mut session = None;
     let mut sound = None;
     let mut source: Option<((isize, RECT), Capture)> = None;
@@ -464,7 +464,7 @@ pub(super) fn capture(samples: Option<Samples>) -> Result<Capture> {
                         source = Some((current, super::desktop(None, current.0, Some(current.1))?));
                     }
                     if sound.is_none() {
-                        sound = samples.clone().map(loopback).transpose()?;
+                        sound = samples.take().map(loopback).transpose()?;
                     }
                     let grab = &mut source.as_mut().unwrap().1;
                     if grab(frame, viewport, stop).is_ok() {

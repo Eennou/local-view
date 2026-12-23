@@ -94,7 +94,7 @@ impl Drop for Desktop {
         }
     }
 }
-fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
+fn capture(q: Option<audio::Source>, monitor: isize) -> Result<Capture> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if monitor == 0 {
         return virtual_display::capture(q);
@@ -102,7 +102,32 @@ fn capture(q: Option<Samples>, monitor: isize) -> Result<Capture> {
     desktop(q, monitor, None)
 }
 
-fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result<Capture> {
+#[test]
+#[ignore = "Requires an interactive Windows desktop with two monitors"]
+fn capture_left_monitor() {
+    let displays = monitors();
+    assert!(displays.len() >= 2);
+    let bounds = |id| unsafe {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(GetMonitorInfoW(HMONITOR(id), &mut info).as_bool());
+        info.rcMonitor
+    };
+    let (id, _) = displays.iter().min_by_key(|(id, _)| bounds(*id).left).unwrap();
+    let rect = bounds(*id);
+    let mut grab = desktop(None, *id, None).unwrap();
+    let mut frame = Frame::default();
+    for _ in 0..10 {
+        grab(&mut frame, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(frame.width, (rect.right - rect.left) as u32);
+        assert_eq!(frame.height, (rect.bottom - rect.top) as u32);
+        assert_eq!(frame.bgra.len(), frame.width as usize * frame.height as usize * 4);
+    }
+}
+
+fn desktop(q: Option<audio::Source>, monitor: isize, expected: Option<RECT>) -> Result<Capture> {
     let sound = q.map(loopback).transpose()?;
     unsafe {
         let mut info = MONITORINFO {
@@ -162,6 +187,8 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
             {
                 return Err("Display layout changed. Restart sharing.".into());
             }
+            // CAPTUREBLT can flicker the system pointer across the entire desktop.
+            // The stream's cursor is composited separately below.
             if !BitBlt(
                 desktop.dc,
                 0,
@@ -171,7 +198,7 @@ fn desktop(q: Option<Samples>, monitor: isize, expected: Option<RECT>) -> Result
                 screen,
                 r.left,
                 r.top,
-                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+                SRCCOPY,
             )
             .as_bool()
             {
@@ -230,10 +257,22 @@ struct Active {
     view: Option<View>,
 }
 const SHOW_RECEIVER: u32 = WM_APP + 1;
-fn start(target: Option<(Target, isize)>, audio: bool, theme: ElementTheme) -> Result<Active> {
+fn start(
+    target: Option<(Target, isize)>,
+    audio: bool,
+    device: Option<cpal::Device>,
+    theme: ElementTheme,
+) -> Result<Active> {
+    if target.is_some() {
+        audio_debug::log(format_args!("sender audio_requested={audio}"));
+    } else {
+        audio_debug::log(format_args!("receiver started"));
+    }
     if let Some((receiver, monitor)) = target {
         return Ok(Active {
-            worker: Worker::start(destination(receiver)?, audio, move |q| capture(q, monitor)),
+            worker: Worker::start(destination(receiver)?, audio, move |q| {
+                capture(q.map(|samples| audio::Source { samples, device }), monitor)
+            }),
             view: None,
         });
     }
@@ -447,6 +486,9 @@ pub fn run() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--virtual-display")) {
         return virtual_display::host();
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--audio-debug")) {
+        audio_debug::start()?;
+    }
     video::warm_up();
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
@@ -488,7 +530,7 @@ pub fn run() -> Result<()> {
         if hwnd.0 == 0 {
             return Err(windows::core::Error::from_win32().into());
         }
-        size_client(hwnd, style, 434, 550);
+        size_client(hwnd, style, 434, 618);
         let host = DesktopWindowXamlSource::new()?;
         let native: IDesktopWindowXamlSourceNative2 = host.cast()?;
         native.AttachToWindow(hwnd)?;
@@ -511,6 +553,15 @@ pub fn run() -> Result<()> {
         if !displays.is_empty() {
             monitor.SetSelectedIndex(0)?;
         }
+        let source: Selector = root.FindName(HSTRING::from("AudioSource"))?.cast()?;
+        let outputs = audio::devices();
+        let items = source.cast::<ItemsControl>()?.Items()?;
+        for label in std::iter::once("System default").chain(outputs.iter().map(|(_, s)| s.as_str())) {
+            items.Append(windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from(label),
+            )?)?;
+        }
+        source.SetSelectedIndex(0)?;
         let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
         show_devices(&selector, &empty, vec![])?;
         let share: SplitButton = root.FindName(HSTRING::from("Share"))?.cast()?;
@@ -539,6 +590,7 @@ pub fn run() -> Result<()> {
             let receive = receive.clone();
             let selector = selector.clone();
             let monitor = monitor.clone();
+            let source = source.clone();
             let share = share.clone();
             let button = button.clone();
             let stop_button = stop_button.clone();
@@ -549,6 +601,8 @@ pub fn run() -> Result<()> {
                 visible(&picker_box, !rx)?;
                 manual.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&monitor, !rx)?;
+                visible(&source, !rx)?;
+                source.cast::<Control>()?.SetIsEnabled(!active)?;
                 monitor.cast::<Control>()?.SetIsEnabled(!active)?;
                 visible(&share, !rx && !active)?;
                 visible(&button, rx && !active)?;
@@ -597,7 +651,20 @@ pub fn run() -> Result<()> {
                 }
                 Some((receiver, *id))
             };
-            match start(target, include_audio, theme_root.ActualTheme()?) {
+            let device = if include_audio && !rx {
+                match source.SelectedIndex()? {
+                    0 => None,
+                    index => {
+                        let Some((device, _)) = outputs.get((index - 1) as usize) else {
+                            return refresh(false, "Select an audio output to capture");
+                        };
+                        Some(device.clone())
+                    }
+                }
+            } else {
+                None
+            };
+            match start(target, include_audio, device, theme_root.ActualTheme()?) {
                 Ok(stream) => {
                     STATE.set(Some(stream));
                     refresh(
