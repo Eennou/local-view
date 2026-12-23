@@ -33,7 +33,8 @@ fn main() {
     let minor = env!("CARGO_PKG_VERSION_MINOR");
     let patch = env!("CARGO_PKG_VERSION_PATCH");
     let description = env!("CARGO_PKG_DESCRIPTION");
-    std::fs::write(&rc, format!(r#"1 ICON "{icon}"
+    std::fs::write(&rc, format!(r#"#pragma code_page(65001)
+1 ICON "{icon}"
 {manifest}
 1 VERSIONINFO
  FILEVERSION {major},{minor},{patch},0
@@ -47,6 +48,7 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Local View\0"
             VALUE "Comments", "{description}\0"
+            VALUE "LegalCopyright", "© 2026 Eennou\0"
             VALUE "FileVersion", "{version}\0"
             VALUE "ProductName", "Local View\0"
             VALUE "ProductVersion", "{version}\0"
