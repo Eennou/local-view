@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use windows::Win32::Graphics::Gdi::*;
 use windows::{
     core::{Interface, HSTRING},
-    Foundation::TypedEventHandler,
+    Foundation::{EventHandler, TypedEventHandler},
     Win32::{
         Foundation::*,
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE},
@@ -470,12 +470,15 @@ pub fn run() -> Result<()> {
         let empty: TextBlock = root.FindName(HSTRING::from("Empty"))?.cast()?;
         show_devices(&selector, &empty, vec![])?;
         let share: SplitButton = root.FindName(HSTRING::from("Share"))?.cast()?;
-        let with_audio: MenuFlyoutItem = share
-            .Flyout()?
-            .cast::<MenuFlyout>()?
-            .Items()?
-            .GetAt(0)?
-            .cast()?;
+        let flyout = share.Flyout()?;
+        let with_audio: MenuFlyoutItem = flyout.cast::<MenuFlyout>()?.Items()?.GetAt(0)?.cast()?;
+        let menu_width = {
+            let share = share.cast::<FrameworkElement>()?;
+            let item = with_audio.cast::<FrameworkElement>()?;
+            flyout.Opening(EventHandler::new(move |_, _| {
+                item.SetWidth(share.ActualWidth()?)
+            }))?
+        };
         let button: ButtonBase = root.FindName(HSTRING::from("Action"))?.cast()?;
         let stop_button: ButtonBase = root.FindName(HSTRING::from("Stop"))?.cast()?;
         let status: TextBlock = root.FindName(HSTRING::from("Status"))?.cast()?;
@@ -642,6 +645,7 @@ pub fn run() -> Result<()> {
         receive.RemoveChecked(checked)?;
         receive.RemoveUnchecked(unchecked)?;
         share.RemoveClick(share_click)?;
+        flyout.RemoveOpening(menu_width)?;
         with_audio.RemoveClick(sound_click)?;
         button.RemoveClick(token)?;
         stop_button.RemoveClick(stop_token)?;
