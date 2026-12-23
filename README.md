@@ -1,6 +1,8 @@
 # Local View
 
-Share screen and system audio between two computers on a LAN. Small portable executable on Windows and Linux (Wayland).
+Share screen and system audio between two computers on a LAN. Small(<2MB) portable executable on Windows and Linux (Wayland).
+
+Low latency, suitable even for video playback on good LAN.
 
 ## Usage
 
@@ -41,6 +43,9 @@ sudo apt install build-essential cmake pkg-config libgtk-4-dev libpipewire-0.3-d
 ```
 
 Run `cargo run --release` from the project directory. Ports, timeouts and video settings are in [config.rs](src/config.rs).
+
+## AI Disclosure
+This project was almost fully written by AI, because I don't wanna waste my time on this small utility. But I reviewed code & chose every piece of the stack carefully, so I think it is well made.
 
 ## Linux desktop icon
 
