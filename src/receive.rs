@@ -3,10 +3,7 @@ use super::*;
 mod video_worker;
 use std::net::UdpSocket;
 
-use fast_image_resize::{
-    images::{Image, ImageRef},
-    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
-};
+mod scale;
 
 use crate::config::VIDEO_IDLE as IDLE;
 pub const WAITING: &str = "Waiting for sender";
@@ -41,31 +38,6 @@ impl Playback {
     fn publish(&mut self, frame: Frame) {
         self.pending = Some(frame);
         self.last_frame = Some(Instant::now());
-    }
-}
-
-// Filter at physical pixel resolution outside the UI thread and the picture lock.
-fn shrink(resizer: &mut Resizer, frame: Frame, (w, h): (u32, u32)) -> Frame {
-    if w == 0 || h == 0 || (w >= frame.width && h >= frame.height) {
-        return frame;
-    }
-    let scale = (w as f64 / frame.width as f64).min(h as f64 / frame.height as f64);
-    let width = ((frame.width as f64 * scale).round() as u32).max(1);
-    let height = ((frame.height as f64 * scale).round() as u32).max(1);
-    let Ok(input) = ImageRef::new(frame.width, frame.height, &frame.bgra, PixelType::U8x4) else {
-        return frame;
-    };
-    let mut output = Image::new(width, height, PixelType::U8x4);
-    let options = ResizeOptions::new()
-        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
-        .use_alpha(false);
-    if resizer.resize(&input, &mut output, &options).is_err() {
-        return frame;
-    }
-    Frame {
-        width,
-        height,
-        bgra: output.into_vec(),
     }
 }
 
@@ -260,15 +232,13 @@ fn resize_and_reconnect() {
     let mut p = Playback::default();
     assert!(matches!(p.poll(80, 60), Update::Unchanged));
     // Fine stripes must average to grey rather than aliasing to black or white.
-    let bgra = (0..320 * 180)
-        .flat_map(|x| [if x % 2 == 0 { 0 } else { 255 }; 4])
-        .collect();
-    let frame = Frame {
-        width: 320,
-        height: 180,
-        bgra,
-    };
-    let small = shrink(&mut Resizer::new(), frame, p.bounds);
+    let mut nv12 = vec![128; 320 * 180 * 3 / 2];
+    for pair in nv12[..320 * 180].chunks_exact_mut(2) {
+        pair.copy_from_slice(&[16, 235]);
+    }
+    let small = scale::Scaler::default()
+        .convert(&nv12, (320, 180), p.bounds)
+        .unwrap();
     assert_eq!((small.width, small.height), (80, 45));
     assert!(small.bgra[(22 * 80 + 40) * 4].abs_diff(128) < 5);
     p.publish(small);

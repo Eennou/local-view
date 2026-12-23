@@ -17,7 +17,6 @@ kodecs-h265 = "0.4.1"
 opus = "0.4"
 yuv = "0.8"
 socket2 = "0.6"
-fast_image_resize = { version = "5", default-features = false, features = ["only_u8x4"] }
 
 [build-dependencies]
 cc = "1"
@@ -49,8 +48,5 @@ lto = "fat"
 codegen-units = 1
 
 # Keep speed optimizations for per-pixel work.
-[profile.release.package.fast_image_resize]
-opt-level = 3
-
 [profile.release.package.yuv]
 opt-level = 3
